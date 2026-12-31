@@ -1,0 +1,148 @@
+#!/bin/busybox sh
+# Fragt beim Einschalten nach dem Passwort, entsperrt den internen Speicher und startet von dort.
+# Ohne Bild oder ohne internen Speicher startet ersatzweise das System von der microSD.
+B=/bin/busybox
+$B mkdir -p /proc /sys /dev /run /tmp /newroot
+$B mount -t proc proc /proc; $B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs dev /dev 2>/dev/null; $B mount -t tmpfs -o mode=755 run /run
+$B --install -s /bin 2>/dev/null
+export DM_DISABLE_UDEV=1 PATH=/usr/bin:/usr/sbin:/bin:/sbin
+. /etc/entsperren.conf
+L=/run/entsperren.log
+t() { cut -d' ' -f1 /proc/uptime; }
+s() { echo "[$(t)] $*" >> $L; echo "entsperren: $*" > /dev/kmsg; }
+s "Start, Kernel $(uname -r)"
+[ -x /etc/vorher.sh ] && /etc/vorher.sh >> $L 2>&1
+for k in $MODULE; do insmod /lib/nachlade/$k.ko >> $L 2>&1 && s "Modul geladen: $k" || s "Modul FEHLER: $k"; done
+$UDEVD --daemon >> $L 2>&1
+udevadm trigger --action=add --subsystem-match=input --subsystem-match=graphics --subsystem-match=drm >> $L 2>&1
+udevadm settle --timeout=10 >> $L 2>&1
+# Auf den echten Bildschirmtreiber warten. "simple" ist nur der Rest von Samsungs Startbild
+fbn() { cat /sys/class/graphics/fb0/name 2>/dev/null; }
+i=0; while :; do case "$(fbn)" in ""|simple*) ;; *) break ;; esac; i=$((i+1)); [ $i -gt 60 ] && { s "Bildschirmtreiber kommt nicht"; dmesg | grep -iE 'panel|dsi|drm|msm|gpio.*shared' | tail -n 15 >> $L; break; }; sleep 0.5; done
+udevadm settle --timeout=5 >> $L 2>&1
+sleep 1
+for h in /sys/class/backlight/*; do [ -e "$h/max_brightness" ] && { m=$(cat "$h/max_brightness"); echo $((m*6/10)) > "$h/brightness" 2>/dev/null; s "Helligkeit $(basename "$h"): $(cat "$h/brightness")/$m"; }; done
+s "Bildschirm: $(ls /dev/fb0 /dev/dri/card* 2>/dev/null | tr '\n' ' ') $(cat /sys/class/graphics/fb0/name 2>/dev/null) $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)"
+for n in /sys/class/input/event*/device/name; do s "Eingabe: $(cat "$n")"; done
+sleep 1
+sage() { printf '\033[2J\033[H\n\n  %s\n' "$*" > /dev/tty0 2>/dev/null; }
+# Lademodus: Samsungs Bootloader startet das ausgeschaltete Geraet, sobald ein Kabel steckt.
+# Bildschirm aus und laden. Ein/Aus-Taste: weiter zur Passwortabfrage. Kabel ab: ausschalten.
+kabel() { for q in /sys/class/power_supply/*; do [ "$(cat "$q/type" 2>/dev/null)" != Battery ] && [ "$(cat "$q/online" 2>/dev/null)" = 1 ] && return 0; done; return 1; }
+akku() { for q in /sys/class/power_supply/*; do [ "$(cat "$q/type" 2>/dev/null)" = Battery ] && cat "$q/capacity" 2>/dev/null && return 0; done; echo '?'; }
+licht() { # aus oder an
+	for q in /sys/class/backlight/*; do
+		[ -e "$q/bl_power" ] || continue; m=/run/hell.$(basename "$q")
+		if [ "$1" = aus ]; then [ -s "$m" ] || cat "$q/brightness" > "$m"; echo 0 > "$q/brightness"; echo 4 > "$q/bl_power"; fi
+	done 2>> $L
+	[ "$1" = aus ] && w=4 || w=0; echo $w > /sys/class/graphics/fb0/blank 2>> $L || s "Bildschirm $1: Schreibfehler"
+	[ "$1" = an ] || return 0
+	for q in /sys/class/backlight/*; do m=/run/hell.$(basename "$q"); [ -s "$m" ] && { echo 0 > "$q/bl_power"; cat "$m" > "$q/brightness"; }; done 2>> $L
+}
+hell() { # leuchtet noch oder wieder etwas?
+	for q in /sys/class/drm/card*-*; do [ "$(cat "$q/enabled" 2>/dev/null)" = enabled ] && [ "$(cat "$q/dpms" 2>/dev/null)" = On ] && return 0; done
+	for q in /sys/class/backlight/*; do [ "$(cat "$q/bl_power" 2>/dev/null)" = 0 ] && return 0; done; return 1
+}
+stand() { for q in /sys/class/drm/card*-*/dpms /sys/class/backlight/*/bl_power /sys/class/backlight/*/actual_brightness; do [ -e "$q" ] && printf '%s=%s ' "$(basename "$q")" "$(cat "$q" 2>/dev/null)"; done; }
+takt() { for q in /sys/devices/system/cpu/cpufreq/policy*; do [ -e "$q/scaling_governor" ] || continue; m=/run/takt.$(basename "$q"); if [ "$1" = spar ]; then cat "$q/scaling_governor" > "$m"; echo powersave > "$q/scaling_governor"; else cat "$m" > "$q/scaling_governor"; fi; done 2>/dev/null; }
+laden() {
+	taste=""; for q in /sys/class/input/event*; do case "$(cat "$q/device/name")" in *pwrkey*|"Power Button") taste=/dev/input/$(basename "$q"); break ;; esac; done
+	[ -c "$taste" ] || { s "Lademodus: keine Ein/Aus-Taste gefunden, uebersprungen"; return; }
+	s "Lademodus, Akku $(akku) %"; takt spar
+	rm -f /run/taste; head -c 24 "$taste" > /run/taste & k=$!
+	sage "Akku $(akku) %, wird geladen. Ein/Aus-Taste zum Starten."
+	n=0; ab=0; wieder=0; dmesg -n 1 2>/dev/null
+	while [ ! -s /run/taste ]; do
+		kill -0 $k 2>/dev/null || { [ -s /run/taste ] || s "Lademodus: Taste nicht lesbar"; break; }
+		n=$((n+1))
+		# Schaltet etwas den Bildschirm wieder ein, gleich noch einmal aus
+		if [ $n -ge 6 ] && { [ $n = 6 ] || hell; }; then
+			w=$((wieder+1)); wieder=$w; [ $w -le 8 ] && { s "Bildschirm aus Nr. $w, vorher: $(stand)"; [ $w -gt 1 ] && dmesg | tail -n 6 >> $L; }
+			licht aus; [ $wieder -le 8 ] && s "danach: $(stand)"
+		fi
+		if kabel; then ab=0; else ab=$((ab+1)); fi
+		[ $ab -ge 5 ] && { s "Kabel abgezogen, schalte aus"; sync; poweroff -f; sleep 30; }
+		sleep 1
+	done
+	kill $k 2>/dev/null; licht an; dmesg -n 4 2>/dev/null; takt zurueck; s "Lademodus beendet, Akku $(akku) %"
+}
+grep -q 'androidboot.mode=charger' /proc/cmdline && kabel && laden
+seit=$(cut -d. -f1 /proc/uptime)
+# Zwei Systeme auf dem internen Speicher: postmarketOS in der Wurzel, Debian im Ordner /debian.
+# Lauter waehlt Debian, Leiser postmarketOS, auch noch waehrend der Passworteingabe. Sonst gilt /start-standard.
+setfont /etc/schrift.psf 2>/dev/null
+leser() {
+	rm -f /run/leser /run/wahl; j=0
+	for q in /sys/class/input/event*; do case "$(cat "$q/device/name")" in *resin*|*gpio*keys*|"AT Translated"*) ;; *) continue ;; esac
+		j=$((j+1)); d=/dev/input/$(basename "$q")
+		( exec 3< "$d"; while dd bs=24 count=1 of=/run/ereignis.$j <&3 2>/dev/null && [ -s /run/ereignis.$j ]; do
+			set -- $(od -An -tu2 -j16 -N8 /run/ereignis.$j); [ "$1" = 1 ] && [ "$3" = 1 ] || continue
+			case "$2" in 115) echo debian > /run/wahl ;; 114) echo postmarketos > /run/wahl ;; esac
+		done ) & echo $! >> /run/leser
+	done
+}
+if [ "${AUSWAHL:-0}" = 1 ]; then
+	leser; sage "Lauter: Debian    Leiser: postmarketOS    sonst: Standard"
+	i=0; while [ $i -lt 8 ] && [ ! -s /run/wahl ]; do i=$((i+1)); sleep 0.5; done
+	[ -s /run/wahl ] && { sage "Ausgewaehlt: $(cat /run/wahl)"; sleep 1; }
+fi
+suche() { # Geraet zu einer Partitionskennung
+	for u in /sys/class/block/*/uevent; do grep -qi "^PARTUUID=$1" "$u" && { r=/dev/$(basename "$(dirname "$u")"); [ -b "$r" ] && return 0; }; done
+	r=$(blkid -t PARTUUID="$1" -o device 2>/dev/null | head -n1); [ -b "$r" ]
+}
+warte_auf() { i=0; while ! suche "$1"; do i=$((i+1)); [ $i -gt "$2" ] && return 1; sleep 0.5; done; }
+# Mit frischem /run und mitgenommenem Protokoll ins eigentliche System
+wechsle() {
+	[ -s /run/leser ] && kill $(cat /run/leser) 2>/dev/null
+	cp $L /newroot/var/log/entsperren.log; chmod 644 /newroot/var/log/entsperren.log; sync
+	udevadm control --exit 2>/dev/null; sleep 0.3; killall systemd-udevd udevd 2>/dev/null
+	umount /run
+	for d in dev proc sys; do mount -o move /$d /newroot/$d; done
+	exec switch_root /newroot /sbin/init
+}
+ziel=intern; grund=""
+case "$(fbn)" in ""|simple*) ziel=karte; grund="kein Bild" ;; esac
+if [ $ziel = intern ]; then
+	if warte_auf "$INTERN" 40; then I=$r; s "Interner Speicher: $I"; else ziel=karte; grund="interner Speicher fehlt"; fi
+fi
+[ $ziel = intern ] && ! cryptsetup isLuks "$I" >> $L 2>&1 && { ziel=karte; grund="interner Speicher ist nicht (mehr) verschluesselt eingerichtet"; }
+v=0; umask 077
+while [ $ziel = intern ]; do
+	export CRYPTTAB_TRIED=$v; v=$((v+1))
+	timeout "${WARTEN:-600}" unl0kr -v > /run/pw 2> /run/unl0kr.log
+	n=$(tr -d '\n' < /run/pw | wc -c)
+	if [ "$n" = 0 ]; then
+		# zehn Minuten nichts getippt: ausschalten statt Akku leeren
+		[ $(($(cut -d. -f1 /proc/uptime) - seit)) -ge "${WARTEN:-600}" ] && { sage "Keine Eingabe, schalte aus"; sleep 2; poweroff -f; }
+		[ $v -gt 20 ] && { ziel=karte; grund="Tastatur startet nicht"; }
+		sleep 1; continue
+	fi
+	tr -d '\n' < /run/pw > /run/pw2
+	sage "Passwort wird geprueft ..."
+	cryptsetup open --key-file /run/pw2 --allow-discards --perf-no_read_workqueue --perf-no_write_workqueue "$I" "$NAME" >> $L 2>&1; rc=$?
+	rm -f /run/pw /run/pw2
+	s "Versuch $v, Code $rc"
+	[ $rc = 2 ] && continue
+	if [ $rc != 0 ]; then grund="Entsperren fehlgeschlagen, Code $rc"; [ $v -ge 5 ] && ziel=karte; continue; fi
+	sage "System wird gestartet ..."
+	e2fsck -p /dev/mapper/$NAME >> $L 2>&1; s "Dateisystempruefung Code $?"
+	umask 022
+	if mount -t ext4 -o rw,noatime /dev/mapper/$NAME /newroot && [ -x /newroot/sbin/init -o -L /newroot/sbin/init ]; then
+		w=$(cat /run/wahl 2>/dev/null); [ -n "$w" ] || w=$(cat /newroot/start-standard 2>/dev/null)
+		if [ "$w" = debian ] && [ -f /newroot/debian/etc/spieltab-fertig ] && [ -L /newroot/debian/sbin/init -o -x /newroot/debian/sbin/init ]; then
+			mkdir -p /zwei /newroot/debian/pmos
+			if mount -o bind /newroot/debian /zwei && mount -o bind /newroot /zwei/pmos; then
+				umount /newroot; mount -o move /zwei /newroot && { s "Start vom internen Speicher: Debian"; wechsle; }
+				s "Debian nicht umschaltbar"; umount /zwei/pmos /zwei 2>/dev/null; mount -t ext4 -o rw,noatime /dev/mapper/$NAME /newroot
+			else s "Debian nicht einhaengbar"; umount /zwei/pmos /zwei 2>/dev/null; fi
+		fi
+		s "Start vom internen Speicher: postmarketOS"; wechsle; fi
+	umount /newroot 2>/dev/null; cryptsetup close "$NAME"; ziel=karte; grund="internes System nicht startbar"
+done
+umask 022
+s "Ersatzstart von der Karte: $grund"
+sage "Starte ersatzweise von der microSD ($grund)"
+if warte_auf "$KARTE" 60 && mount -t ext4 -o rw "$r" /newroot; then wechsle; fi
+sage "Weder interner Speicher noch microSD startbar. Neustart in 60 Sekunden."
+sleep 60; reboot -f

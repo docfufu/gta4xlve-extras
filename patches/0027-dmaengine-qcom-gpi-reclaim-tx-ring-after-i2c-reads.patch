@@ -1,0 +1,76 @@
+Subject: dmaengine: qcom: gpi: reclaim the TX ring after I2C reads
+
+An I2C read queues only CONFIG and GO TREs on the TX channel. They raise no
+completion event, so the TX read pointer never moves. With a 64 element ring
+every 32nd read fails with "not enough space in ring, avail:1 required:3",
+which then resets the channels. Pen samples get lost that way.
+
+Reclaim the TX side when the RX side of the transfer has completed.
+
+Assisted-by: Claude
+---
+diff --git a/drivers/dma/qcom/gpi.c b/drivers/dma/qcom/gpi.c
+index a5055a627..684c5c6f2 100644
+--- a/drivers/dma/qcom/gpi.c
++++ b/drivers/dma/qcom/gpi.c
+@@ -910,6 +910,40 @@ static irqreturn_t gpi_handle_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * An I2C read only queues CONFIG and GO TREs on the TX channel. Those never
++ * raise a completion event, so neither the TX read pointer nor the TX
++ * descriptors would be reclaimed and the ring runs full after a few dozen
++ * reads. The transfers of an I2C GPII are strictly serialized: once the RX side
++ * has completed, everything that was issued on TX has been consumed.
++ */
++static void gpi_i2c_reclaim_tx(struct gchan *gchan)
++{
++	struct gchan *tx = &gchan->gpii->gchan[GPI_TX_CHAN];
++	struct virt_dma_desc *vd, *tmp;
++	unsigned long flags;
++	LIST_HEAD(list);
++
++	if (gchan->protocol != QCOM_GPI_I2C || gchan->chid != GPI_RX_CHAN ||
++	    tx->pm_state != ACTIVE_STATE)
++		return;
++
++	spin_lock_irqsave(&tx->vc.lock, flags);
++	list_splice_tail_init(&tx->vc.desc_issued, &list);
++	list_for_each_entry(vd, &list, node)
++		dma_cookie_complete(&vd->tx);
++	tx->ch_ring.rp = tx->ch_ring.wp;
++	spin_unlock_irqrestore(&tx->vc.lock, flags);
++
++	/* make sure rp updates are immediately visible to all cores */
++	smp_wmb();
++
++	list_for_each_entry_safe(vd, tmp, &list, node) {
++		list_del(&vd->node);
++		kfree(to_gpi_desc(vd));
++	}
++}
++
+ /* process DMA Immediate completion data events */
+ static void gpi_process_imed_data_event(struct gchan *gchan,
+ 					struct immediate_data_event *imed_event)
+@@ -981,6 +1015,9 @@ static void gpi_process_imed_data_event(struct gchan *gchan,
+ 		result.result = DMA_TRANS_NOERROR;
+ 	result.residue = gpi_desc->len - imed_event->length;
+ 
++	if (result.result == DMA_TRANS_NOERROR)
++		gpi_i2c_reclaim_tx(gchan);
++
+ 	dma_cookie_complete(&vd->tx);
+ 	dmaengine_desc_get_callback_invoke(&vd->tx, &result);
+ 
+@@ -1060,6 +1097,9 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
+ 	result.residue = gpi_desc->len - compl_event->length;
+ 	dev_dbg(gpii->gpi_dev->dev, "Residue %d\n", result.residue);
+ 
++	if (result.result == DMA_TRANS_NOERROR)
++		gpi_i2c_reclaim_tx(gchan);
++
+ 	dma_cookie_complete(&vd->tx);
+ 	dmaengine_desc_get_callback_invoke(&vd->tx, &result);
+ 

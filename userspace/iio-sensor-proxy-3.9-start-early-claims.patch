@@ -1,0 +1,75 @@
+--- a/src/iio-sensor-proxy.c	2026-03-02 19:19:51.000000000 +0000
++++ b/src/iio-sensor-proxy.c	2026-12-30 19:19:54.142192584 +0000
+@@ -426,7 +426,8 @@
+ 	if (driver_type_exists (data, driver_type) &&
+ 	    g_hash_table_size (ht) == 0) {
+ 		SensorDevice *sensor_device = DEVICE_FOR_TYPE(driver_type);
+-		driver_set_polling (sensor_device, FALSE);
++		if (sensor_device)
++			driver_set_polling (sensor_device, FALSE);
+ 	}
+ }
+ 
+@@ -525,8 +526,13 @@
+ 		if (driver_type_exists (data, driver_type)) {
+ 			SensorDevice *sensor_device = DEVICE_FOR_TYPE(driver_type);
+ 
+-			/* No other clients for this sensor? Start it */
+-			if (g_hash_table_size (ht) == 1) {
++			if (!sensor_device) {
++				/* Still being opened, name_acquired_handler() starts it
++				 * once that is done. */
++				g_ptr_array_add (data->sensor_startup_dbus_invocations_delayed[driver_type],
++						 invocation);
++			} else if (g_hash_table_size (ht) == 1) {
++				/* No other clients for this sensor? Start it */
+ 				/* Return the dbus invocation only after we receive the first
+ 				 * reading from the sensor, so that the client has a valid
+ 				 * measurement to work with right after calling Claim(). */
+@@ -742,12 +748,17 @@
+ 	/* Initialize DBus clients hash table before DBus is fully exposed */
+ 	data->client = g_udev_client_new (subsystems);
+ 
+-	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
++	for (guint i = 0; i < NUM_SENSOR_TYPES; i++) {
+ 		data->clients[i] = create_clients_hash_table ();
++		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
++	}
+ 
+ 	data->connection = g_object_ref (connection);
+ }
+ 
++static void maybe_notify_sensor_startup_finished (SensorData *data,
++						  DriverType  type);
++
+ static void
+ name_acquired_handler (GDBusConnection *connection,
+ 		       const gchar     *name,
+@@ -765,8 +776,6 @@
+ 	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
+ 		SensorDevice *sensor_device;
+ 
+-		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
+-
+ 		if (!driver_type_exists (data, i))
+ 			continue;
+ 
+@@ -775,10 +784,18 @@
+ 		if (!sensor_device) {
+ 			DRIVER_FOR_TYPE(i) = NULL;
+ 			g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
++			/* Don't leave early claimers waiting for a sensor that isn't there */
++			maybe_notify_sensor_startup_finished (data, i);
+ 			continue;
+ 		}
+ 
+ 		DEVICE_FOR_TYPE(i) = sensor_device;
++
++		/* Drivers such as the SSC ones iterate the main context while they
++		 * are opened, so clients can claim a sensor before it is ready.
++		 * Start it on their behalf now. */
++		if (g_hash_table_size (data->clients[i]) > 0)
++			driver_set_polling (sensor_device, TRUE);
+ 	}
+ 
+ 	if (!any_sensors_left (data))

@@ -1,0 +1,126 @@
+Subject: net: qrtr: ns: retry announcing services when the remote says HELLO first
+
+Until our own HELLO is out, qrtr_node_enqueue() returns -EAGAIN for everything
+else. If the remote is faster, the name service fails to announce the local
+servers and never tries again. The SM7125 modem firmware then stalls during
+initialization, which leaves the tablet without Wi-Fi.
+
+Retry the announcement until the HELLO has been sent.
+
+Assisted-by: Claude
+---
+diff --git a/net/qrtr/ns.c b/net/qrtr/ns.c
+index bcb090ee7..a0349a9c7 100644
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -25,6 +25,7 @@ static struct {
+ 	u32 lookup_count;
+ 	struct workqueue_struct *workqueue;
+ 	struct work_struct work;
++	struct delayed_work announce_work;
+ 	void (*saved_data_ready)(struct sock *sk);
+ 	int local_node;
+ } qrtr_ns;
+@@ -70,6 +71,7 @@ struct qrtr_node {
+ 	unsigned int id;
+ 	struct xarray servers;
+ 	u32 server_count;
++	unsigned int announce_retries;
+ };
+ 
+ /* Max nodes, server, lookup limits are chosen based on the current platform
+@@ -80,6 +82,10 @@ struct qrtr_node {
+ #define QRTR_NS_MAX_SERVERS 256
+ #define QRTR_NS_MAX_LOOKUPS 128
+ 
++/* Keep trying for up to 10 s to announce the local servers to a new node */
++#define QRTR_NS_ANNOUNCE_RETRIES	500
++#define QRTR_NS_ANNOUNCE_DELAY_MS	20
++
+ static u16 node_count;
+ 
+ static struct qrtr_node *node_get(unsigned int node_id)
+@@ -230,6 +236,8 @@ static int announce_servers(struct sockaddr_qrtr *sq)
+ 		if (ret < 0) {
+ 			if (ret == -ENODEV)
+ 				continue;
++			if (ret == -EAGAIN)
++				return ret;
+ 
+ 			pr_err("failed to announce new service\n");
+ 			return ret;
+@@ -327,9 +335,57 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
+ 	return 0;
+ }
+ 
++static void qrtr_ns_announce_work(struct work_struct *work)
++{
++	struct sockaddr_qrtr sq = { AF_QIPCRTR, 0, QRTR_PORT_CTRL };
++	struct qrtr_node *node;
++	unsigned long index;
++	bool again = false;
++
++	xa_for_each(&nodes, index, node) {
++		if (!node->announce_retries)
++			continue;
++
++		sq.sq_node = node->id;
++		if (announce_servers(&sq) != -EAGAIN) {
++			node->announce_retries = 0;
++			continue;
++		}
++
++		if (--node->announce_retries)
++			again = true;
++		else
++			pr_err("giving up announcing services to node %u\n", node->id);
++	}
++
++	if (again)
++		queue_delayed_work(qrtr_ns.workqueue, &qrtr_ns.announce_work,
++				   msecs_to_jiffies(QRTR_NS_ANNOUNCE_DELAY_MS));
++}
++
+ static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
+ {
+-	return announce_servers(sq);
++	struct qrtr_node *node;
++	int ret;
++
++	ret = announce_servers(sq);
++	if (ret != -EAGAIN)
++		return ret;
++
++	/*
++	 * The remote was faster than our own HELLO, until that is out nothing
++	 * else may be sent. Without the list of servers some modem firmware
++	 * stalls during initialization, so announce them again later.
++	 */
++	node = node_get(sq->sq_node);
++	if (!node)
++		return -ENOMEM;
++
++	node->announce_retries = QRTR_NS_ANNOUNCE_RETRIES;
++	queue_delayed_work(qrtr_ns.workqueue, &qrtr_ns.announce_work,
++			   msecs_to_jiffies(QRTR_NS_ANNOUNCE_DELAY_MS));
++
++	return 0;
+ }
+ 
+ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
+@@ -711,6 +767,7 @@ int qrtr_ns_init(void)
+ 
+ 	INIT_LIST_HEAD(&qrtr_ns.lookups);
+ 	INIT_WORK(&qrtr_ns.work, qrtr_ns_worker);
++	INIT_DELAYED_WORK(&qrtr_ns.announce_work, qrtr_ns_announce_work);
+ 
+ 	ret = sock_create_kern(&init_net, AF_QIPCRTR, SOCK_DGRAM,
+ 			       PF_QIPCRTR, &qrtr_ns.sock);
+@@ -784,6 +841,7 @@ void qrtr_ns_remove(void)
+ 	write_unlock_bh(&qrtr_ns.sock->sk->sk_callback_lock);
+ 
+ 	cancel_work_sync(&qrtr_ns.work);
++	cancel_delayed_work_sync(&qrtr_ns.announce_work);
+ 	synchronize_net();
+ 	destroy_workqueue(qrtr_ns.workqueue);
+ 
