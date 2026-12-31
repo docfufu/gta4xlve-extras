@@ -1,8 +1,9 @@
-# Extras for postmarketOS on the Galaxy Tab S6 Lite 2022 (SM-P613, gta4xlve)
+# Debian and postmarketOS on the Galaxy Tab S6 Lite 2022 (SM-P613, gta4xlve)
 
 Fixes that go on top of [pliskin-industrie/gta4xlve-pmos](https://github.com/pliskin-industrie/gta4xlve-pmos)
 (kernel 7.3.3). That port, and the work by [mikroffarad](https://github.com/mikroffarad/linux/tree/gta4xlve-dev)
-it builds on, did the hard part. This repository only fills some gaps.
+it builds on, did the hard part. This repository fills some gaps
+and shows how to run **Debian testing with KDE Plasma** on the same kernel.
 
 > Only for SM-P613 / SM-P619 (Snapdragon 720G), **not** SM-P610 / SM-P615 (Exynos).
 > Tested on **one** SM-P613, first from microSD, now from encrypted internal storage. Back up your partitions first. Use at your own risk.
@@ -10,6 +11,20 @@ it builds on, did the hard part. This repository only fills some gaps.
 | Automatic rotation | S Pen: open a link, select text |
 |---|---|
 | ![Screen follows the tablet from portrait to landscape and back](docs/rotation.gif) | ![S Pen opens a link and selects text in the browser](docs/pen.gif) |
+
+## Two systems, one kernel
+
+| | postmarketOS / Nura | Debian testing (forky) |
+|---|---|---|
+| Desktop | KDE Plasma | KDE Plasma 6.7 |
+| Display, GPU, touch, S Pen, rotation | works | works |
+| Wi-Fi, Bluetooth audio, speakers | works | works, needs three small fixes |
+| Encrypted internal storage | works | works |
+| How to | [Usage](#usage) | [docs/debian.md](docs/debian.md) |
+
+Both live on the encrypted internal storage of my tablet. Volume up or down picks one at boot.
+Debian brings glibc and the large Debian archive, so more ready-made software runs than on Alpine.
+There is no ready-made Debian image here: [docs/debian.md](docs/debian.md) lists the packages and fixes you need.
 
 > **Applied patch 0026 before 31 December 2026?** Please take the new version. The first one threw away 15 of 16 pen
 > samples, so strokes lagged behind and looked angular. See "Pen samples" below.
@@ -24,7 +39,6 @@ it builds on, did the hard part. This repository only fills some gaps.
 | Bluetooth audio | controller usually gone after boot | works after every boot so far | `scripts/radio-setup.sh` |
 | Encrypted internal storage | - | passphrase prompt with on-screen keyboard | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Charging while switched off | boots the system | charges with the screen off | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
-| Debian testing with Plasma | - | works next to postmarketOS | [docs/debian.md](docs/debian.md) |
 | Wi-Fi at boot | sometimes missing | there on every boot so far | `patches/0028-*.patch` |
 
 Not covered: microphone, headphone jack, cameras, USB host. 
@@ -86,7 +100,8 @@ Apply the kernel patches on top of the 25 patches of the base port and rebuild k
 git apply /path/to/gta4xlve-extras/patches/*.patch
 ```
 
-Run the scripts on a PC that can reach the tablet over SSH. Their messages are in German.
+The kernel is the same for both systems. The scripts below are for postmarketOS, for Debian see [docs/debian.md](docs/debian.md).
+Run them on a PC that can reach the tablet over SSH. Their messages are in German.
 
 ```sh
 bash scripts/speakers-setup.sh user@tablet
