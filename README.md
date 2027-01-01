@@ -21,7 +21,8 @@ and shows how to run **Debian testing with KDE Plasma** on the same kernel.
 | Wi-Fi, Bluetooth audio, speakers | works | works, needs a few small fixes |
 | USB sticks | works | works |
 | Cameras, front and rear | work, no autofocus | work, no autofocus |
-| Microphone | same script, not tested there yet | works |
+| Microphone | works | works |
+| Light sensor | works | same kernel, not tested there yet |
 | Encrypted internal storage | works | works |
 | How to | [Usage](#usage) | [docs/debian.md](docs/debian.md) |
 
@@ -43,6 +44,7 @@ There is no ready-made Debian image here: [docs/debian.md](docs/debian.md) lists
 | USB sticks (host mode) | not working | works, the port detects them by itself | `patches/0029-*.patch` |
 | Microphone | not working | works, main microphone only | `scripts/microphone-setup.sh` |
 | Cameras (front 5 MP, rear 8 MP) | not working | both work at 30 fps, photos in Plasma Camera, fixed focus | `patches/0030-*` to `0033-*`, `scripts/camera-setup.sh` |
+| Light sensor | not found | reports lux values to the desktop | `patches/0034-*.patch`, `scripts/rotation-setup.sh` |
 | Encrypted internal storage | - | passphrase prompt with on-screen keyboard | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Charging while switched off | boots the system | charges with the screen off | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Wi-Fi at boot | sometimes missing | there on every boot so far | `patches/0028-*.patch` |
@@ -116,6 +118,11 @@ whole profile and you are left with "Dummy Output". It records on `hw:0,1`, sepa
 **Rotation.** The accelerometer sits behind the ADSP. No kernel change is needed. It takes `hexagonrpcd`, `libssc`,
 `iio-sensor-proxy`, Samsung's sensor configuration from the vendor partition, and the registry from `persist`.
 The script reads both from **your own** device. The mount matrix is `-1, 0, 0; 0, -1, 0; 0, 0, 1`.
+
+**Light sensor.** A Vishay **VEML3328** behind the same sensor core. Its 3.0 V supply, pm6150l LDO5, had no user in the device
+tree, so Linux switched it off and the sensor core found nothing at boot. Patch 0034 keeps it on. `iio-sensor-proxy` then
+reports it without further changes, as `rotation-setup.sh` already enables `ssc-light`. Measured: 43 lux in a lit room,
+5 when covered. KWin 6.7 and 6.8 contain automatic brightness that builds on this.
 
 `hexagonrpcd` checks only once whether `/dev/fastrpc-adsp` exists. If the ADSP comes up a moment later, the service is
 skipped and rotation is missing until the next boot. The script now makes it wait for the device.

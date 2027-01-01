@@ -1,0 +1,31 @@
+Subject: arm64: dts: qcom: sm7125-samsung-gta4xlve: power the light sensor
+
+The VEML3328 ambient light sensor sits behind the sensor core of the ADSP,
+next to the accelerometer. Its 3.0 V supply (pm6150l LDO5) is described but has
+no consumer, so Linux switches it off as unused. The sensor core looks for the
+sensor once at boot, finds nothing and never reports it.
+
+Keep the supply on, as the vendor kernel does.
+
+Assisted-by: Claude
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts b/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
+--- a/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
++++ b/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
+@@ -447,6 +447,16 @@
+ 	};
+ };
+ 
++/*
++ * Supplies the VEML3328 light sensor. It sits behind the sensor core of the ADSP,
++ * which looks for it once at boot and cannot switch this supply on itself.
++ */
++&vreg_l5c_1p8 {
++	regulator-min-microvolt = <3000000>;
++	regulator-max-microvolt = <3000000>;
++	regulator-always-on;
++};
++
+ /* On this board L18 feeds the camera I/O at 1.8 V and L5 the lens motor */
+ &vreg_l18a_3p0 {
+ 	regulator-min-microvolt = <1800000>;
