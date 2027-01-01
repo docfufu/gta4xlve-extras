@@ -20,6 +20,7 @@ and shows how to run **Debian testing with KDE Plasma** on the same kernel.
 | Display, GPU, touch, S Pen, rotation | works | works |
 | Wi-Fi, Bluetooth audio, speakers | works | works, needs a few small fixes |
 | USB sticks | works | works |
+| Cameras, front and rear | work, no autofocus | work, no autofocus |
 | Microphone | same script, not tested there yet | works |
 | Encrypted internal storage | works | works |
 | How to | [Usage](#usage) | [docs/debian.md](docs/debian.md) |
@@ -41,11 +42,12 @@ There is no ready-made Debian image here: [docs/debian.md](docs/debian.md) lists
 | Bluetooth audio | controller usually gone after boot | works after every boot so far | `scripts/radio-setup.sh` |
 | USB sticks (host mode) | not working | works, the port detects them by itself | `patches/0029-*.patch` |
 | Microphone | not working | works, main microphone only | `scripts/microphone-setup.sh` |
+| Cameras (front 5 MP, rear 8 MP) | not working | both work at 30 fps, photos in Plasma Camera, fixed focus | `patches/0030-*` to `0033-*`, `scripts/camera-setup.sh` |
 | Encrypted internal storage | - | passphrase prompt with on-screen keyboard | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Charging while switched off | boots the system | charges with the screen off | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Wi-Fi at boot | sometimes missing | there on every boot so far | `patches/0028-*.patch` |
 
-Not covered: second microphone, headphone jack, cameras, USB Power Delivery. Keyboards and hubs on the USB port are untested.
+Not covered: second microphone, headphone jack, autofocus, USB Power Delivery. Keyboards and hubs on the USB port are untested.
 
 Measured once each on my device: 2 % (Debian) and 4 % (postmarketOS, 9 hours) battery overnight in standby, about 9 % per hour of light use.
 
@@ -90,6 +92,23 @@ powers the port, and keeps it off after an overload until you pull the plug. It 
 tablet while a device is connected. I tested detach, overload and role changes in QEMU with simulated chips, and a 256 GB stick
 followed by a charger on the tablet. **This patch touches the charger chip**, so check afterwards that yours still charges.
 
+**Cameras.** Front: GalaxyCore **GC5035**, 2 lanes on CSIPHY2, I2C 0x37. Rear: Samsung **S5K4HA**, 4 lanes on CSIPHY0,
+I2C 0x2d, with a DW9807 compatible lens driver at 0x0c. libcamera 0.8 processes the raw images on the GPU, about 12 ms per
+frame at 1280x960. The sensors are not calibrated in libcamera, so colours are neutral at best and it prints warnings about
+missing properties. These are harmless.
+
+- **Rear camera silent:** GPIO 10 switches its 1.2 V supply on this board. The panel node had claimed that pin as the
+  display's TE input, so the sensor never answered. Patch 0033 releases it.
+- **Lens does not answer:** it needs the camera I/O supply (LDO18) as well, which also pulls up its I2C bus.
+- **Focus:** libcamera does not focus here. Position 400 was the sharpest in my sweep at about one metre, patch 0032 makes
+  it the default. I measured the position on the tablet, the built-in default is only build-tested so far.
+- **Video:** recording works, but Plasma Camera complains that the encoder cannot keep up. 720p at 24 fps in H.264 is a safer
+  setting to start with.
+
+This builds on other people's work: the sc7180-camss patches by George Chan, the GC5035 driver from ChromeOS, Samsung's
+GPL kernel for the register tables, the S5KJN1 driver as a model, and the Galaxy S10 port by omnipha, which showed the S5K4HA
+running on mainline.
+
 **Microphone.** The main microphone is ADC1, recorded through `TX_CODEC_DMA_TX_3`. The route to the DSP has to be in the
 `SectionVerb` of the UCM profile. If it is only set by the device, PipeWire cannot open the microphone while probing, drops the
 whole profile and you are left with "Dummy Output". It records on `hw:0,1`, separate from playback.
@@ -108,18 +127,21 @@ stays `undefined`. `userspace/iio-sensor-proxy-3.9-start-early-claims.patch` sta
 ## Usage
 
 Apply the kernel patches on top of the 25 patches of the base port and rebuild kernel, DTB and modules
-(`CONFIG_TOUCHSCREEN_WACOM_W9000=m`, `CONFIG_TYPEC_SM5714=m`, `CONFIG_USB_DWC3_DUAL_ROLE=y`):
+(`CONFIG_TOUCHSCREEN_WACOM_W9000=m`, `CONFIG_TYPEC_SM5714=m`, `CONFIG_USB_DWC3_DUAL_ROLE=y`,
+`CONFIG_MEDIA_CAMERA_SUPPORT=y`, `CONFIG_VIDEO_CAMERA_SENSOR=y`, `CONFIG_I2C_QCOM_CCI=m`, `CONFIG_VIDEO_QCOM_CAMSS=m`,
+`CONFIG_VIDEO_GC5035=m`, `CONFIG_VIDEO_S5K4HA=m`, `CONFIG_VIDEO_DW9807_VCM=m`, `CONFIG_UDMABUF=y`, `CONFIG_DMABUF_HEAPS_SYSTEM=y`):
 
 ```sh
 git apply /path/to/gta4xlve-extras/patches/*.patch
 ```
 
-The kernel is the same for both systems. The scripts below are for postmarketOS, `microphone-setup.sh` works on both. For Debian see [docs/debian.md](docs/debian.md).
+The kernel is the same for both systems. The scripts below are for postmarketOS, `microphone-setup.sh` and `camera-setup.sh` work on both. For Debian see [docs/debian.md](docs/debian.md).
 Run them on a PC that can reach the tablet over SSH. Their messages are in German.
 
 ```sh
 bash scripts/speakers-setup.sh user@tablet
 bash scripts/microphone-setup.sh user@tablet         # after speakers-setup.sh, records a short sample
+bash scripts/camera-setup.sh user@tablet             # libcamera, access rights, one test picture per camera
 bash scripts/radio-setup.sh user@tablet einrichten                                    # then reboot
 PERSIST=/path/to/persist.img bash scripts/rotation-setup.sh user@tablet einrichten   # then reboot
 bash scripts/rotation-setup.sh user@tablet ausrichten 180                            # then reboot

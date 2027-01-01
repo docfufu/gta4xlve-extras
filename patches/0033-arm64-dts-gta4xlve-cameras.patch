@@ -1,0 +1,361 @@
+Subject: arm64: dts: qcom: sm7125-samsung-gta4xlve: add both cameras
+
+Describe the camera subsystem, both sensors, the rear lens and their supplies.
+
+GPIO 10 switches the 1.2 V core supply of the rear sensor on this board. The
+panel node claimed it as the display's TE input through the inherited pinctrl
+state, so the rear camera never answered. Drop it from the panel.
+
+Assisted-by: Claude
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts b/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
+index d95d37cf9..4a6d4c4df 100644
+--- a/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
++++ b/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
+@@ -5,6 +5,7 @@
+ 
+ /dts-v1/;
+ 
++#include <dt-bindings/clock/qcom,camcc-sc7180.h>
+ #include <dt-bindings/phy/phy-qcom-qusb2.h>
+ #include <dt-bindings/firmware/qcom,scm.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
+@@ -102,6 +103,10 @@ &bluetooth {
+ &display_panel {
+ 	compatible = "boe,tv104wum";
+ 
++	/* GPIO 10 is not a TE input on this board, it switches the rear camera's 1.2 V */
++	pinctrl-0 = <&mdss_dsi_active>;
++	pinctrl-1 = <&mdss_dsi_suspend>;
++
+ 	pp1800-supply = <&vreg_l13a_1p8>;
+ 	avdd-supply = <&lcd_bias_vp>;
+ 	avee-supply = <&lcd_bias_vn>;
+@@ -398,3 +403,327 @@ usbpd_int_default: usbpd-int-default-state {
+ 		bias-disable;
+ 	};
+ };
++
++/ {
++	/* All four are switched by GPIOs, the cameras share the 1.8 V I/O supply */
++	cam_rear_2p8: regulator-cam-rear-2p8 {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-rear-2p8";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&tlmm 22 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-enable-ramp-delay = <1000>;
++	};
++
++	cam_rear_1p2: regulator-cam-rear-1p2 {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-rear-1p2";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		gpio = <&tlmm 10 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-enable-ramp-delay = <1000>;
++	};
++
++	cam_front_2p8: regulator-cam-front-2p8 {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-front-2p8";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&tlmm 63 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-enable-ramp-delay = <1000>;
++	};
++
++	cam_front_1p2: regulator-cam-front-1p2 {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-front-1p2";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		gpio = <&tlmm 14 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-enable-ramp-delay = <1000>;
++	};
++};
++
++/* On this board L18 feeds the camera I/O at 1.8 V and L5 the lens motor */
++&vreg_l18a_3p0 {
++	regulator-min-microvolt = <1800000>;
++	regulator-max-microvolt = <1800000>;
++};
++
++&vreg_l5a_2p7 {
++	regulator-min-microvolt = <2800000>;
++	regulator-max-microvolt = <2800000>;
++};
++
++&soc {
++	cci: cci@ac4a000 {
++		compatible = "qcom,sdm845-cci", "qcom,msm8996-cci";
++		reg = <0 0x0ac4a000 0 0x1000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		interrupts = <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>;
++		power-domains = <&camcc TITAN_TOP_GDSC>;
++
++		clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
++			 <&camcc CAM_CC_SOC_AHB_CLK>,
++			 <&camcc CAM_CC_CPAS_AHB_CLK>,
++			 <&camcc CAM_CC_CCI_0_CLK>;
++		clock-names = "camnoc_axi", "soc_ahb", "cpas_ahb", "cci";
++		assigned-clocks = <&camcc CAM_CC_CCI_0_CLK_SRC>;
++		assigned-clock-rates = <37500000>;
++
++		pinctrl-names = "default", "sleep";
++		pinctrl-0 = <&cci_default>;
++		pinctrl-1 = <&cci_sleep>;
++
++		i2c-bus@0 {
++			reg = <0>;
++			clock-frequency = <400000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			camera@2d {
++				compatible = "samsung,s5k4ha";
++				reg = <0x2d>;
++
++				clocks = <&camcc CAM_CC_MCLK0_CLK>;
++				assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++				assigned-clock-rates = <24000000>;
++
++				reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
++				vdda-supply = <&cam_rear_2p8>;
++				vddd-supply = <&cam_rear_1p2>;
++				vddio-supply = <&vreg_l18a_3p0>;
++				afvdd-supply = <&vreg_l5a_2p7>;
++
++				pinctrl-names = "default";
++				pinctrl-0 = <&cam_rear_default>;
++
++				lens-focus = <&cam_rear_lens>;
++				orientation = <1>;
++				rotation = <270>;
++
++				port {
++					cam_rear_out: endpoint {
++						data-lanes = <1 2 3 4>;
++						link-frequencies = /bits/ 64 <336000000>;
++						remote-endpoint = <&camss_csiphy0_in>;
++					};
++				};
++			};
++		};
++
++		i2c-bus@1 {
++			reg = <1>;
++			clock-frequency = <400000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			camera@37 {
++				compatible = "galaxycore,gc5035";
++				reg = <0x37>;
++
++				clocks = <&camcc CAM_CC_MCLK4_CLK>;
++				clock-names = "mclk";
++				clock-frequency = <24000000>;
++
++				resetb-gpios = <&tlmm 21 GPIO_ACTIVE_LOW>;
++				avdd28-supply = <&cam_front_2p8>;
++				dvdd12-supply = <&cam_front_1p2>;
++				iovdd-supply = <&vreg_l18a_3p0>;
++
++				pinctrl-names = "default";
++				pinctrl-0 = <&cam_front_default>;
++
++				orientation = <0>;
++				rotation = <90>;
++
++				port {
++					cam_front_out: endpoint {
++						data-lanes = <1 2>;
++						link-frequencies = /bits/ 64 <438000000>;
++						remote-endpoint = <&camss_csiphy2_in>;
++					};
++				};
++			};
++		};
++	};
++
++	camss: isp@acb3000 {
++		compatible = "qcom,sc7180-camss";
++		reg = <0 0x0acb3000 0 0x1000>,
++		      <0 0x0acba000 0 0x1000>,
++		      <0 0x0acc8000 0 0x1000>,
++		      <0 0x0ac65000 0 0x1000>,
++		      <0 0x0ac66000 0 0x1000>,
++		      <0 0x0ac67000 0 0x1000>,
++		      <0 0x0ac68000 0 0x1000>,
++		      <0 0x0acaf000 0 0x4000>,
++		      <0 0x0acb6000 0 0x4000>,
++		      <0 0x0acc4000 0 0x4000>;
++		reg-names = "csid0", "csid1", "csid2", "csiphy0", "csiphy1", "csiphy2",
++			    "csiphy3", "vfe0", "vfe1", "vfe_lite";
++
++		interrupts = <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 473 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 479 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 461 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 467 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 472 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "csid0", "csid1", "csid2", "csiphy0", "csiphy1", "csiphy2",
++				  "csiphy3", "vfe0", "vfe1", "vfe_lite";
++
++		clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
++			 <&camcc CAM_CC_CPAS_AHB_CLK>,
++			 <&camcc CAM_CC_IFE_0_CSID_CLK>,
++			 <&camcc CAM_CC_IFE_1_CSID_CLK>,
++			 <&camcc CAM_CC_IFE_LITE_CSID_CLK>,
++			 <&camcc CAM_CC_CSIPHY0_CLK>,
++			 <&camcc CAM_CC_CSI0PHYTIMER_CLK>,
++			 <&camcc CAM_CC_CSIPHY1_CLK>,
++			 <&camcc CAM_CC_CSI1PHYTIMER_CLK>,
++			 <&camcc CAM_CC_CSIPHY2_CLK>,
++			 <&camcc CAM_CC_CSI2PHYTIMER_CLK>,
++			 <&camcc CAM_CC_CSIPHY3_CLK>,
++			 <&camcc CAM_CC_CSI3PHYTIMER_CLK>,
++			 <&camcc CAM_CC_SOC_AHB_CLK>,
++			 <&camcc CAM_CC_IFE_0_CLK>,
++			 <&camcc CAM_CC_IFE_0_AXI_CLK>,
++			 <&camcc CAM_CC_IFE_0_CPHY_RX_CLK>,
++			 <&camcc CAM_CC_IFE_1_CLK>,
++			 <&camcc CAM_CC_IFE_1_AXI_CLK>,
++			 <&camcc CAM_CC_IFE_1_CPHY_RX_CLK>,
++			 <&camcc CAM_CC_IFE_LITE_CLK>,
++			 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>;
++		clock-names = "camnoc_axi",
++			      "cpas_ahb",
++			      "csi0",
++			      "csi1",
++			      "csi2",
++			      "csiphy0",
++			      "csiphy0_timer",
++			      "csiphy1",
++			      "csiphy1_timer",
++			      "csiphy2",
++			      "csiphy2_timer",
++			      "csiphy3",
++			      "csiphy3_timer",
++			      "soc_ahb",
++			      "vfe0",
++			      "vfe0_axi",
++			      "vfe0_cphy_rx",
++			      "vfe1",
++			      "vfe1_axi",
++			      "vfe1_cphy_rx",
++			      "vfe_lite",
++			      "vfe_lite_cphy_rx";
++
++		iommus = <&apps_smmu 0x820 0x0>,
++			 <&apps_smmu 0x840 0x0>,
++			 <&apps_smmu 0x860 0x0>;
++
++		interconnects = <&gem_noc MASTER_APPSS_PROC 0 &config_noc SLAVE_CAMERA_CFG 0>,
++				<&mmss_noc MASTER_CAMNOC_HF0 0 &mc_virt SLAVE_EBI1 0>,
++				<&mmss_noc MASTER_CAMNOC_HF1 0 &mc_virt SLAVE_EBI1 0>,
++				<&mmss_noc MASTER_CAMNOC_SF 0 &mc_virt SLAVE_EBI1 0>;
++		interconnect-names = "ahb", "hf0_mnoc", "hf1_mnoc", "sf_mnoc";
++
++		power-domains = <&camcc IFE_0_GDSC>,
++				<&camcc IFE_1_GDSC>,
++				<&camcc TITAN_TOP_GDSC>;
++		power-domain-names = "ife0", "ife1", "top";
++
++		vdda-phy-supply = <&vreg_l4a_0p9>;
++		vdda-pll-supply = <&vreg_l3c_1p2>;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				camss_csiphy0_in: endpoint {
++					data-lanes = <0 1 2 3>;
++					remote-endpoint = <&cam_rear_out>;
++				};
++			};
++
++			port@2 {
++				reg = <2>;
++
++				camss_csiphy2_in: endpoint {
++					data-lanes = <0 1>;
++					remote-endpoint = <&cam_front_out>;
++				};
++			};
++		};
++	};
++};
++
++&i2c9 {
++	status = "okay";
++
++	cam_rear_lens: lens@c {
++		compatible = "dongwoon,dw9807-vcm";
++		reg = <0x0c>;
++		vdd-supply = <&vreg_l5a_2p7>;
++		/* also pulls up the I2C lines */
++		vio-supply = <&vreg_l18a_3p0>;
++	};
++};
++
++&tlmm {
++	cci_default: cci-default-state {
++		pins = "gpio17", "gpio18", "gpio19", "gpio20";
++		function = "cci_i2c";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	cci_sleep: cci-sleep-state {
++		pins = "gpio17", "gpio18", "gpio19", "gpio20";
++		function = "cci_i2c";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	cam_rear_default: cam-rear-default-state {
++		mclk-pins {
++			pins = "gpio13";
++			function = "cam_mclk";
++			drive-strength = <4>;
++			bias-disable;
++		};
++
++		reset-pins {
++			pins = "gpio24";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
++	cam_front_default: cam-front-default-state {
++		mclk-pins {
++			pins = "gpio23";
++			function = "cam_mclk";
++			drive-strength = <4>;
++			bias-disable;
++		};
++
++		reset-pins {
++			pins = "gpio21";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++};

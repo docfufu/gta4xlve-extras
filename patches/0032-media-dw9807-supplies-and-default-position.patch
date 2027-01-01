@@ -1,0 +1,191 @@
+Subject: media: dw9807-vcm: handle supplies, start at a useful position
+
+Switch the motor and I/O supplies with runtime PM. Merely opening the device no
+longer powers the lens, it follows the sensor through a device link instead.
+
+Nothing focuses automatically yet. Start at position 400, which is sharp from
+about one metre on the Galaxy Tab S6 Lite 2022 (parameter default_position).
+
+Assisted-by: Claude
+---
+diff --git a/drivers/media/i2c/dw9807-vcm.c b/drivers/media/i2c/dw9807-vcm.c
+index 4148009e0..602d7aca3 100644
+--- a/drivers/media/i2c/dw9807-vcm.c
++++ b/drivers/media/i2c/dw9807-vcm.c
+@@ -6,7 +6,9 @@
+ #include <linux/i2c.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
+ #include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ 
+@@ -38,9 +40,18 @@
+ 
+ #define MAX_RETRY		10
+ 
++/*
++ * Nothing focuses automatically yet, so start at a useful distance. The default
++ * is sharp from about one metre on the Galaxy Tab S6 Lite 2022.
++ */
++static int default_position = 400;
++module_param(default_position, int, 0444);
++MODULE_PARM_DESC(default_position, "lens position until userspace sets one (0-1023)");
++
+ struct dw9807_device {
+ 	struct v4l2_ctrl_handler ctrls_vcm;
+ 	struct v4l2_subdev sd;
++	struct regulator_bulk_data supplies[2];	/* motor and bus */
+ 	u16 current_val;
+ };
+ 
+@@ -116,9 +127,15 @@ static int dw9807_set_ctrl(struct v4l2_ctrl *ctrl)
+ 
+ 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE) {
+ 		struct i2c_client *client = v4l2_get_subdevdata(&dev_vcm->sd);
++		int ret = 0;
+ 
+ 		dev_vcm->current_val = ctrl->val;
+-		return dw9807_set_dac(client, ctrl->val);
++		/* Without power the position is applied on the next resume */
++		if (pm_runtime_get_if_active(&client->dev) > 0) {
++			ret = dw9807_set_dac(client, ctrl->val);
++			pm_runtime_put(&client->dev);
++		}
++		return ret;
+ 	}
+ 
+ 	return -EINVAL;
+@@ -128,22 +145,6 @@ static const struct v4l2_ctrl_ops dw9807_vcm_ctrl_ops = {
+ 	.s_ctrl = dw9807_set_ctrl,
+ };
+ 
+-static int dw9807_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+-{
+-	return pm_runtime_resume_and_get(sd->dev);
+-}
+-
+-static int dw9807_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+-{
+-	pm_runtime_put(sd->dev);
+-
+-	return 0;
+-}
+-
+-static const struct v4l2_subdev_internal_ops dw9807_int_ops = {
+-	.open = dw9807_open,
+-	.close = dw9807_close,
+-};
+ 
+ static const struct v4l2_subdev_ops dw9807_ops = { };
+ 
+@@ -163,7 +164,9 @@ static int dw9807_init_controls(struct dw9807_device *dev_vcm)
+ 	v4l2_ctrl_handler_init(hdl, 1);
+ 
+ 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
+-			  0, DW9807_MAX_FOCUS_POS, DW9807_FOCUS_STEPS, 0);
++			  0, DW9807_MAX_FOCUS_POS, DW9807_FOCUS_STEPS,
++			  clamp(default_position, 0, DW9807_MAX_FOCUS_POS));
++	dev_vcm->current_val = clamp(default_position, 0, DW9807_MAX_FOCUS_POS);
+ 
+ 	dev_vcm->sd.ctrl_handler = hdl;
+ 	if (hdl->error) {
+@@ -175,6 +178,8 @@ static int dw9807_init_controls(struct dw9807_device *dev_vcm)
+ 	return 0;
+ }
+ 
++static int dw9807_vcm_suspend(struct device *dev);
++
+ static int dw9807_probe(struct i2c_client *client)
+ {
+ 	struct dw9807_device *dw9807_dev;
+@@ -185,9 +190,15 @@ static int dw9807_probe(struct i2c_client *client)
+ 	if (dw9807_dev == NULL)
+ 		return -ENOMEM;
+ 
++	dw9807_dev->supplies[0].supply = "vdd";
++	dw9807_dev->supplies[1].supply = "vio";
++	rval = devm_regulator_bulk_get(&client->dev, ARRAY_SIZE(dw9807_dev->supplies),
++				       dw9807_dev->supplies);
++	if (rval)
++		return dev_err_probe(&client->dev, rval, "cannot get the supplies\n");
++
+ 	v4l2_i2c_subdev_init(&dw9807_dev->sd, client, &dw9807_ops);
+ 	dw9807_dev->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+-	dw9807_dev->sd.internal_ops = &dw9807_int_ops;
+ 
+ 	rval = dw9807_init_controls(dw9807_dev);
+ 	if (rval)
+@@ -199,9 +210,16 @@ static int dw9807_probe(struct i2c_client *client)
+ 
+ 	dw9807_dev->sd.entity.function = MEDIA_ENT_F_LENS;
+ 
++	rval = regulator_bulk_enable(ARRAY_SIZE(dw9807_dev->supplies), dw9807_dev->supplies);
++	if (rval)
++		goto err_cleanup;
++	usleep_range(5000, 5500);
++
+ 	rval = v4l2_async_register_subdev(&dw9807_dev->sd);
+-	if (rval < 0)
++	if (rval < 0) {
++		regulator_bulk_disable(ARRAY_SIZE(dw9807_dev->supplies), dw9807_dev->supplies);
+ 		goto err_cleanup;
++	}
+ 
+ 	pm_runtime_set_active(&client->dev);
+ 	pm_runtime_enable(&client->dev);
+@@ -222,6 +240,9 @@ static void dw9807_remove(struct i2c_client *client)
+ 	struct dw9807_device *dw9807_dev = sd_to_dw9807_vcm(sd);
+ 
+ 	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		dw9807_vcm_suspend(&client->dev);
++	pm_runtime_set_suspended(&client->dev);
+ 
+ 	dw9807_subdev_cleanup(dw9807_dev);
+ }
+@@ -250,10 +271,12 @@ static int __maybe_unused dw9807_vcm_suspend(struct device *dev)
+ 	/* Power down */
+ 	ret = i2c_master_send(client, tx_data, sizeof(tx_data));
+ 	if (ret < 0) {
+-		dev_err(&client->dev, "I2C write CTL fail ret = %d\n", ret);
+-		return ret;
++		/* The supply may be off already, this must not block the next resume */
++		dev_dbg(&client->dev, "I2C write CTL fail ret = %d\n", ret);
+ 	}
+ 
++	regulator_bulk_disable(ARRAY_SIZE(dw9807_dev->supplies), dw9807_dev->supplies);
++
+ 	return 0;
+ }
+ 
+@@ -271,11 +294,17 @@ static int  __maybe_unused dw9807_vcm_resume(struct device *dev)
+ 	const char tx_data[2] = { DW9807_CTL_ADDR, 0x00 };
+ 	int ret, val;
+ 
++	ret = regulator_bulk_enable(ARRAY_SIZE(dw9807_dev->supplies), dw9807_dev->supplies);
++	if (ret)
++		return ret;
++	usleep_range(5000, 5500);
++
+ 	/* Power on */
+ 	ret = i2c_master_send(client, tx_data, sizeof(tx_data));
+ 	if (ret < 0) {
+ 		dev_err(&client->dev, "I2C write CTL fail ret = %d\n", ret);
+-		return ret;
++		/* A sensor may depend on this device, better no focus than no picture */
++		return 0;
+ 	}
+ 
+ 	for (val = dw9807_dev->current_val % DW9807_CTRL_STEPS;
+@@ -300,7 +329,7 @@ static const struct of_device_id dw9807_of_table[] = {
+ MODULE_DEVICE_TABLE(of, dw9807_of_table);
+ 
+ static const struct dev_pm_ops dw9807_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(dw9807_vcm_suspend, dw9807_vcm_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(dw9807_vcm_suspend, dw9807_vcm_resume, NULL)
+ };
+ 

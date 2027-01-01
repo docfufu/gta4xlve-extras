@@ -4,7 +4,7 @@ Debian runs with the same kernel, modules and fixes. These packages from Debian 
 
 `rmtfs tqftpserv qrtr-tools hexagonrpcd libssc-dev iio-sensor-proxy alsa-ucm-conf mesa-vulkan-drivers libgl1-mesa-dri unl0kr`
 
-Working on my tablet: display, GPU, touch, S Pen, rotation, Wi-Fi, Bluetooth audio, speakers, microphone (`scripts/microphone-setup.sh`), USB sticks, standby, on-screen keyboard (`plasma-keyboard`).
+Working on my tablet: display, GPU, touch, S Pen, rotation, Wi-Fi, Bluetooth audio, speakers, microphone (`scripts/microphone-setup.sh`), USB sticks, both cameras (`scripts/camera-setup.sh`), standby, on-screen keyboard (`plasma-keyboard`).
 
 ## What Debian does not do by itself
 
