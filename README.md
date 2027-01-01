@@ -22,7 +22,7 @@ and shows how to run **Debian testing with KDE Plasma** on the same kernel.
 | USB sticks | works | works |
 | Cameras, front and rear | work, no autofocus | work, no autofocus |
 | Microphone | works | works |
-| Light sensor | works | same kernel, not tested there yet |
+| Light sensor, automatic brightness | works | works |
 | Encrypted internal storage | works | works |
 | How to | [Usage](#usage) | [docs/debian.md](docs/debian.md) |
 
@@ -122,7 +122,7 @@ The script reads both from **your own** device. The mount matrix is `-1, 0, 0; 0
 **Light sensor.** A Vishay **VEML3328** behind the same sensor core. Its 3.0 V supply, pm6150l LDO5, had no user in the device
 tree, so Linux switched it off and the sensor core found nothing at boot. Patch 0034 keeps it on. `iio-sensor-proxy` then
 reports it without further changes, as `rotation-setup.sh` already enables `ssc-light`. Measured: 43 lux in a lit room,
-5 when covered. Automatic brightness in Plasma 6.8 works with it.
+5 when covered. Automatic brightness in Plasma 6.7 and 6.8 works with it.
 
 `hexagonrpcd` checks only once whether `/dev/fastrpc-adsp` exists. If the ADSP comes up a moment later, the service is
 skipped and rotation is missing until the next boot. The script now makes it wait for the device.
