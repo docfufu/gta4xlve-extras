@@ -30,8 +30,12 @@ s=re.sub(r'(\n[ \t]*)onExited: \{\s*uiVisible = false;\s*\}', r'\1// spieltab: o
 s=re.sub(r'uiVisible = seenPositionChange;', 'uiVisible = uiVisible || seenPositionChange;', s)
 # Beim Tippen sichtbar lassen, auch ohne Mauszeiger
 s=re.sub(r'(property bool blockUI: )containsMouse && (\(mainStack)', r'\1\2', s)
+# In der Schonfrist nach dem automatischen Sperren laeuft die Passwortpruefung nicht an: nachholen, solange das Feld sichtbar ist
+if "spieltab-pruefung" not in s and "id: graceLockTimer" in s and s.count("authenticator.startAuthenticating()")==2:
+    s=re.sub(r'(\n[ \t]*)Timer \{\s*id: graceLockTimer\b', lambda m: m.group(1)+"Timer { // spieltab-pruefung"+m.group(1)+"    interval: 1000; repeat: true"+m.group(1)+"    running: lockScreenRoot.uiVisible && !graceLockTimer.running"+m.group(1)+"    onTriggered: authenticator.startAuthenticating()"+m.group(1)+"}"+m.group(0), s, count=1)
 if s==a: print("nichts zu aendern, schon korrigiert oder neue Plasma-Fassung"); sys.exit(0)
 if s.count("{")!=s.count("}") + (a.count("{")-a.count("}")): sys.exit("unerwarteter Aufbau")
-open(sys.argv[2],"w",encoding="utf-8").write(a)
+import os
+if "spieltab" not in a: open(sys.argv[2],"w",encoding="utf-8").write(a)
 open(p,"w",encoding="utf-8").write(s); print("korrigiert")
 # ENDE
