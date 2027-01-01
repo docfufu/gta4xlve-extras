@@ -61,6 +61,7 @@ printf "MODULE='%s'\n" "$MODULE" >> "$D/etc/entsperren.conf"
 # Auswahl nur, wenn es ein zweites System gibt
 [ -f /debian/etc/spieltab-fertig ] && printf 'AUSWAHL=1\n' >> "$D/etc/entsperren.conf"
 [ -f "$H/schrift.psf" ] && cp "$H/schrift.psf" "$D/etc/schrift.psf"
+[ -f "$H/tafel" ] && { cp "$H/tafel" "$D/bin/tafel"; chmod 755 "$D/bin/tafel"; TAFEL_PPM=1 chroot "$D" /bin/tafel 3:Test | head -c 2 | grep -q P6 || { rm -f "$D/bin/tafel"; echo "Hinweis: grosse Schrift laeuft nicht, normaler Text"; }; }
 for w in qcom/a630_sqe.fw qcom/a630_gmu.bin qcom/sm7125/gta4xlve/a615_zap.mbn; do
 	n=0; for q in /lib/firmware/$w /lib/firmware/$w.zst /lib/firmware/$w.xz; do [ -f "$q" ] && { lege "$q"; n=1; }; done
 	[ $n = 1 ] || echo "Hinweis: Firmware $w nicht gefunden"

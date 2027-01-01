@@ -1,0 +1,688 @@
+Subject: usb: typec, power: sm5714: USB host mode on the Galaxy Tab S6 Lite 2022
+
+The USB port only worked as a peripheral. Add a driver for the Type-C block of
+the SM5714 (I2C 0x33) that detects what is plugged in and switches the data
+role, and a VBUS regulator in the charger driver (I2C 0x49) that supplies
+5.1 V, limited to 900 mA. The regulator also routes D+/D- to the SoC through
+the MUIC block (I2C 0x25).
+
+The supply is never switched on against an external one, and it stays off after
+an overload until the plug is pulled. No Power Delivery, no VCONN, USB 2 only.
+Register values follow the Samsung vendor kernel.
+
+Assisted-by: Claude
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts b/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
+index b248fc54d..d95d37cf9 100644
+--- a/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
++++ b/arch/arm64/boot/dts/qcom/sm7125-samsung-gta4xlve.dts
+@@ -332,6 +332,11 @@ &venus {
+ };
+ 
+ &usb_1_dwc3 {
++	/* The SM5714 on the Type-C port decides, peripheral until it does */
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
++
+ 	/* USB2 LPM (L1) in gadget mode causes link drops, as on the vendor kernel */
+ 	snps,usb2-gadget-lpm-disable;
+ 	snps,has-lpm-erratum;
+@@ -362,3 +367,34 @@ sm5714-fg@71 {
+ 		monitored-battery = <&battery>;
+ 	};
+ };
++
++&i2c4 {
++	sm5714-charger@49 {
++		usb_otg_vbus: usb-otg-vbus {
++			regulator-name = "usb-otg-vbus";
++		};
++	};
++};
++
++&i2c11 {
++	status = "okay";
++
++	typec@33 {
++		compatible = "siliconmitus,sm5714-typec";
++		reg = <0x33>;
++		interrupts-extended = <&tlmm 104 IRQ_TYPE_LEVEL_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&usbpd_int_default>;
++		vbus-supply = <&usb_otg_vbus>;
++		usb-role-switch = <&usb_1_dwc3>;
++	};
++};
++
++&tlmm {
++	usbpd_int_default: usbpd-int-default-state {
++		pins = "gpio104";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++};
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index f0f4b3a09..acc7eb26e 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1215,6 +1215,8 @@ config BATTERY_SM5714
+ config CHARGER_SM5714
+ 	tristate "SiliconMitus SM5714 Charger support"
+ 	depends on I2C
++	depends on REGULATOR
++	select REGMAP_I2C
+ 	help
+ 	  Say Y here to enable support for the Charger unit of the SM5714
+ 	  multi-function device.
+diff --git a/drivers/power/supply/sm5714-charger.c b/drivers/power/supply/sm5714-charger.c
+index 4677a879e..0b6c06076 100644
+--- a/drivers/power/supply/sm5714-charger.c
++++ b/drivers/power/supply/sm5714-charger.c
+@@ -3,13 +3,17 @@
+  * Copyright (c) 2024, map220v <map220v300@gmail.com>
+  */
+ 
++#include <linux/cleanup.h>
+ #include <linux/delay.h>
++#include <linux/devm-helpers.h>
+ #include <linux/i2c.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/property.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/driver.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+ 
+@@ -25,9 +29,36 @@
+ #define SM5714_CHG_REG_CHGCNTL4           0x1A
+ #define SM5714_CHG_REG_CHGCNTL5           0x1B
+ 
++#define SM5714_CHG_REG_CNTL2              0x14
++#define SM5714_CHG_OP_MODE_MASK           GENMASK(3, 0)
++#define SM5714_CHG_OP_MODE_CHG_ON_VBUS    0x5
++#define SM5714_CHG_OP_MODE_USB_OTG        0x7
++#define SM5714_CHG_REG_BSTCNTL1           0x23
++#define SM5714_CHG_BST_MASK               (GENMASK(7, 6) | GENMASK(3, 0))
++#define SM5714_CHG_BST_5100MV_900MA       ((1 << 6) | 0x6)
++#define SM5714_CHG_BST_4500MV_500MA       ((0 << 6) | 0x1)
++#define SM5714_CHG_STATUS1_VBUSPOK        BIT(0)
++#define SM5714_CHG_STATUS3_OTGFAIL        BIT(2)
++#define SM5714_CHG_STATUS4_BOOSTPOK       BIT(1)
++
++/* The MUIC block connects the D+/D- pins of the port */
++#define SM5714_MUIC_ADDR                  0x25
++#define SM5714_MUIC_REG_CNTL              0x05
++#define SM5714_MUIC_CNTL_BC12OFF          BIT(1)
++#define SM5714_MUIC_REG_MANUAL_SW         0x06
++#define SM5714_MUIC_MANUAL_USB            (BIT(7) | (1 << 3) | 1)
++
+ struct sm5714_charger {
+ 	struct power_supply *psy;
+ 	struct regmap *regmap;
++	struct i2c_client *i2c;
++	struct i2c_client *muic;
++	struct regulator_dev *otg_rdev;
++	struct delayed_work otg_work;
++	struct mutex otg_lock;	/* protects the OTG state below */
++	bool otg_on;		/* VBUS requested by the Type-C driver */
++	bool boost_on;		/* this chip supplies VBUS */
++	u8 muic_cntl, muic_sw;
+ 	bool use_autostop;
+ };
+ 
+@@ -81,6 +112,182 @@ static int chg_set_topoff_current(struct sm5714_charger *charger, int mA)
+ 	return regmap_update_bits(charger->regmap, SM5714_CHG_REG_CHGCNTL5, (0x1F << 0), (offset << 0));
+ }
+ 
++static int sm5714_i2c_update(struct i2c_client *i2c, u8 reg, u8 mask, u8 val)
++{
++	int ret = i2c_smbus_read_byte_data(i2c, reg);
++
++	if (ret < 0)
++		return ret;
++	return i2c_smbus_write_byte_data(i2c, reg, (ret & ~mask) | val);
++}
++
++static int sm5714_boost_off(struct sm5714_charger *drv)
++{
++	int ret, ret2;
++
++	ret = sm5714_i2c_update(drv->i2c, SM5714_CHG_REG_CNTL2, SM5714_CHG_OP_MODE_MASK,
++				SM5714_CHG_OP_MODE_CHG_ON_VBUS);
++	ret2 = sm5714_i2c_update(drv->i2c, SM5714_CHG_REG_BSTCNTL1, SM5714_CHG_BST_MASK,
++				 SM5714_CHG_BST_4500MV_500MA);
++	if (!ret)
++		drv->boost_on = false;
++	return ret ?: ret2;
++}
++
++static int sm5714_boost_start(struct sm5714_charger *drv)
++{
++	int ret, i;
++
++	/*
++	 * Never drive VBUS against another supply. Give a charger that has just
++	 * been unplugged time to discharge.
++	 */
++	for (i = 0; i < 10; i++) {
++		ret = i2c_smbus_read_byte_data(drv->i2c, SM5714_CHG_REG_STATUS1);
++		if (ret < 0)
++			return ret;
++		if (!(ret & SM5714_CHG_STATUS1_VBUSPOK))
++			break;
++		msleep(50);
++	}
++	if (ret & SM5714_CHG_STATUS1_VBUSPOK) {
++		dev_info(&drv->i2c->dev, "VBUS is supplied externally\n");
++		return 0;
++	}
++
++	ret = sm5714_i2c_update(drv->i2c, SM5714_CHG_REG_BSTCNTL1, SM5714_CHG_BST_MASK,
++				SM5714_CHG_BST_5100MV_900MA);
++	if (ret < 0)
++		return ret;
++
++	drv->boost_on = true;
++	ret = sm5714_i2c_update(drv->i2c, SM5714_CHG_REG_CNTL2, SM5714_CHG_OP_MODE_MASK,
++				SM5714_CHG_OP_MODE_USB_OTG);
++	if (ret < 0)
++		sm5714_boost_off(drv);
++	return ret;
++}
++
++static void sm5714_otg_work(struct work_struct *work)
++{
++	struct sm5714_charger *drv = container_of(work, struct sm5714_charger, otg_work.work);
++	int st3, st4;
++
++	scoped_guard(mutex, &drv->otg_lock) {
++		if (!drv->boost_on)
++			return;
++
++		st3 = i2c_smbus_read_byte_data(drv->i2c, SM5714_CHG_REG_STATUS3);
++		st4 = i2c_smbus_read_byte_data(drv->i2c, SM5714_CHG_REG_STATUS4);
++		if (st3 >= 0 && st4 >= 0 && !(st3 & SM5714_CHG_STATUS3_OTGFAIL)) {
++			dev_dbg(&drv->i2c->dev, "boost status 0x%02x 0x%02x\n", st3, st4);
++			queue_delayed_work(system_freezable_wq, &drv->otg_work, HZ);
++			return;
++		}
++		/* Stays off until the plug is pulled */
++		dev_warn(&drv->i2c->dev, "USB supply overloaded or not readable, switching off (%d %d)\n",
++			 st3, st4);
++		sm5714_boost_off(drv);
++		if (drv->boost_on)
++			queue_delayed_work(system_freezable_wq, &drv->otg_work, HZ / 4);
++	}
++	power_supply_changed(drv->psy);
++}
++
++static int sm5714_otg_enable(struct regulator_dev *rdev)
++{
++	struct sm5714_charger *drv = rdev_get_drvdata(rdev);
++	int ret;
++
++	scoped_guard(mutex, &drv->otg_lock) {
++		if (drv->otg_on)
++			return 0;
++
++		/* Connect D+/D- to the SoC and keep the charger detection off them */
++		ret = i2c_smbus_read_byte_data(drv->muic, SM5714_MUIC_REG_CNTL);
++		if (ret < 0)
++			return ret;
++		drv->muic_cntl = ret;
++		ret = i2c_smbus_read_byte_data(drv->muic, SM5714_MUIC_REG_MANUAL_SW);
++		if (ret < 0)
++			return ret;
++		drv->muic_sw = ret;
++		i2c_smbus_write_byte_data(drv->muic, SM5714_MUIC_REG_CNTL,
++					  drv->muic_cntl | SM5714_MUIC_CNTL_BC12OFF);
++		i2c_smbus_write_byte_data(drv->muic, SM5714_MUIC_REG_MANUAL_SW,
++					  (drv->muic_sw & BIT(6)) | SM5714_MUIC_MANUAL_USB);
++
++		ret = sm5714_boost_start(drv);
++		if (ret < 0) {
++			i2c_smbus_write_byte_data(drv->muic, SM5714_MUIC_REG_MANUAL_SW, drv->muic_sw);
++			i2c_smbus_write_byte_data(drv->muic, SM5714_MUIC_REG_CNTL, drv->muic_cntl);
++			return ret;
++		}
++		drv->otg_on = true;
++		dev_info(&drv->i2c->dev, "USB supply on, D+/D- switch was 0x%02x\n", drv->muic_sw);
++	}
++	queue_delayed_work(system_freezable_wq, &drv->otg_work, msecs_to_jiffies(200));
++	power_supply_changed(drv->psy);
++	return 0;
++}
++
++static int sm5714_otg_disable(struct regulator_dev *rdev)
++{
++	struct sm5714_charger *drv = rdev_get_drvdata(rdev);
++	int ret = 0;
++
++	scoped_guard(mutex, &drv->otg_lock) {
++		if (!drv->otg_on)
++			return 0;
++		if (drv->boost_on)
++			ret = sm5714_boost_off(drv);
++		if (drv->boost_on)
++			return ret;
++		i2c_smbus_write_byte_data(drv->muic, SM5714_MUIC_REG_MANUAL_SW, drv->muic_sw);
++		i2c_smbus_write_byte_data(drv->muic, SM5714_MUIC_REG_CNTL, drv->muic_cntl);
++		drv->otg_on = false;
++	}
++	cancel_delayed_work(&drv->otg_work);
++	power_supply_changed(drv->psy);
++	return 0;
++}
++
++static int sm5714_otg_is_enabled(struct regulator_dev *rdev)
++{
++	struct sm5714_charger *drv = rdev_get_drvdata(rdev);
++
++	return drv->otg_on;
++}
++
++static const struct regulator_ops sm5714_otg_ops = {
++	.enable = sm5714_otg_enable,
++	.disable = sm5714_otg_disable,
++	.is_enabled = sm5714_otg_is_enabled,
++};
++
++static const struct regulator_desc sm5714_otg_desc = {
++	.name = "usb-otg-vbus",
++	.of_match = "usb-otg-vbus",
++	.ops = &sm5714_otg_ops,
++	.type = REGULATOR_VOLTAGE,
++	.owner = THIS_MODULE,
++	.fixed_uV = 5100000,
++	.n_voltages = 1,
++};
++
++static void sm5714_charger_shutdown(struct i2c_client *i2c)
++{
++	struct sm5714_charger *drv = i2c_get_clientdata(i2c);
++
++	if (!drv || !drv->i2c)
++		return;
++
++	cancel_delayed_work_sync(&drv->otg_work);
++	guard(mutex)(&drv->otg_lock);
++	if (drv->boost_on)
++		sm5714_boost_off(drv);
++}
++
+ static int sm5714_charger_get_property(struct power_supply *psy,
+ 				   enum power_supply_property psp,
+ 				   union power_supply_propval *val)
+@@ -101,14 +308,17 @@ static int sm5714_charger_get_property(struct power_supply *psy,
+ 		break;
+ 	case POWER_SUPPLY_PROP_ONLINE:
+ 		error = regmap_read(drv->regmap, SM5714_CHG_REG_STATUS1, &value);
+-		val->intval = value & 0x1 ? 1 : 0;
++		/* Do not mistake our own supply for a charger */
++		val->intval = (value & 0x1) && !drv->boost_on ? 1 : 0;
+ 		break;
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		error = regmap_read(drv->regmap, SM5714_CHG_REG_STATUS1, &reg_st1);
+ 		error = regmap_read(drv->regmap, SM5714_CHG_REG_STATUS2, &reg_st2);
+ 		error = regmap_read(drv->regmap, SM5714_CHG_REG_STATUS3, &reg_st3);
+ 
+-		if (reg_st2 & (0x1 << 5))
++		if (drv->boost_on)
++			status = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (reg_st2 & (0x1 << 5))
+ 			status = POWER_SUPPLY_STATUS_FULL;
+ 		else if (reg_st2 & (0x1 << 3))
+ 			status = POWER_SUPPLY_STATUS_CHARGING;
+@@ -160,6 +370,7 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
+ 	struct device *dev = &i2c->dev;
+ 	struct power_supply_config charger_cfg = {};
+ 	struct sm5714_charger *drv;
++	struct fwnode_handle *child;
+ 	int input_current_limit = 500, charging_current = 500, topoff_current = 100;
+ 
+ 	drv = devm_kzalloc(&i2c->dev, sizeof(*drv), GFP_KERNEL);
+@@ -210,6 +421,31 @@ static int sm5714_charger_probe(struct i2c_client *i2c)
+ 		return PTR_ERR(drv->psy);
+ 	}
+ 
++	child = device_get_named_child_node(dev, "usb-otg-vbus");
++	if (child) {
++		struct regulator_config cfg = { .dev = dev, .driver_data = drv };
++
++		fwnode_handle_put(child);
++		drv->i2c = i2c;
++		i2c_set_clientdata(i2c, drv);
++		error = devm_mutex_init(dev, &drv->otg_lock);
++		if (error)
++			return error;
++		error = devm_delayed_work_autocancel(dev, &drv->otg_work, sm5714_otg_work);
++		if (error)
++			return error;
++
++		/* Charging must work even if the USB supply cannot be set up */
++		drv->muic = devm_i2c_new_dummy_device(dev, i2c->adapter, SM5714_MUIC_ADDR);
++		if (IS_ERR(drv->muic)) {
++			dev_err(dev, "no access to the D+/D- switch: %pe\n", drv->muic);
++			return 0;
++		}
++		drv->otg_rdev = devm_regulator_register(dev, &sm5714_otg_desc, &cfg);
++		if (IS_ERR(drv->otg_rdev))
++			dev_err(dev, "no USB supply: %pe\n", drv->otg_rdev);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -231,6 +467,7 @@ static struct i2c_driver sm5714_charger_driver = {
+ 		.of_match_table = sm5714_of_match_table,
+ 	},
+ 	.probe	= sm5714_charger_probe,
++	.shutdown = sm5714_charger_shutdown,
+ 	.id_table   = sm5714_i2c_ids,
+ };
+ 
+diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
+index 2f80c2792..ca085e38a 100644
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -88,6 +88,15 @@ config TYPEC_HD3SS3220
+ 	  If you choose to build this driver as a dynamically linked module, the
+ 	  module will be called hd3ss3220.ko.
+ 
++config TYPEC_SM5714
++	tristate "Silicon Mitus SM5714 Type-C attach detection"
++	depends on I2C && REGULATOR
++	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
++	help
++	  Say Y or M here to let the USB port of Samsung devices with the SM5714
++	  (e.g. Galaxy Tab S6 Lite 2022) switch to host mode and supply 5 V when
++	  a stick, a keyboard or a hub is plugged in.
++
+ config TYPEC_STUSB160X
+ 	tristate "STMicroelectronics STUSB160x Type-C controller driver"
+ 	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+diff --git a/drivers/usb/typec/Makefile b/drivers/usb/typec/Makefile
+index 8a6a1c663..6c599988f 100644
+--- a/drivers/usb/typec/Makefile
++++ b/drivers/usb/typec/Makefile
+@@ -12,3 +12,4 @@ obj-$(CONFIG_TYPEC_STUSB160X) 	+= stusb160x.o
+ obj-$(CONFIG_TYPEC_RT1719)	+= rt1719.o
+ obj-$(CONFIG_TYPEC_WUSB3801)	+= wusb3801.o
+ obj-$(CONFIG_TYPEC)		+= mux/
++obj-$(CONFIG_TYPEC_SM5714)	+= sm5714-typec.o
+diff --git a/drivers/usb/typec/sm5714-typec.c b/drivers/usb/typec/sm5714-typec.c
+new file mode 100644
+index 000000000..f64adcf96
+--- /dev/null
++++ b/drivers/usb/typec/sm5714-typec.c
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * USB Type-C attach detection for the Silicon Mitus SM5714 (PDIC block)
++ *
++ * Detects on the CC pins whether a charger/computer or a device (stick,
++ * keyboard, hub) is plugged in, selects the USB data role and supplies 5 V in
++ * the latter case. Power Delivery messages are not handled, so sources are used
++ * at their 5 V default. Register values follow the Samsung vendor driver.
++ */
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regulator/consumer.h>
++#include <linux/usb/role.h>
++#include <linux/workqueue.h>
++
++#define REG_INT1		0x01
++#define REG_INT_MASK1		0x06
++#define REG_STATUS1		0x0b
++#define   INT1_ATTACH		BIT(3)
++#define   INT1_DETACH		BIT(4)
++#define REG_CC_STATUS		0x28
++#define   CC_ATTACH_TYPE	GENMASK(2, 0)
++#define   CC_ATTACH_SOURCE	1	/* partner supplies power */
++#define   CC_ATTACH_SINK	2	/* partner wants power */
++#define REG_CC_CNTL1		0x29
++#define   CC_CNTL1_DRP		0x41	/* leave the sink only mode set by the boot loader */
++#define REG_CC_CNTL3		0x2b
++#define   CC_CNTL3_OP_EN	0x80
++#define   CC_CNTL3_UNATT_SNK	0x82
++#define REG_PD_CNTL2		0x39
++#define   PD_CNTL2_DFP_SRC	(BIT(0) | BIT(1))
++#define REG_PD_STATE0		0xd5
++#define   PD_STATE0_CC		GENMASK(3, 0)
++#define   PD_STATE0_CC_DISABLED	1
++
++struct sm5714_typec {
++	struct i2c_client *client;
++	struct regulator *vbus;
++	struct usb_role_switch *role_sw;
++	struct delayed_work work;
++	struct mutex lock;	/* serialises attach handling */
++	bool vbus_on;
++	bool drp;
++	int attached;
++};
++
++static int sm5714_typec_update(struct sm5714_typec *tc, u8 reg, u8 mask, u8 val)
++{
++	int ret = i2c_smbus_read_byte_data(tc->client, reg);
++
++	if (ret < 0)
++		return ret;
++	return i2c_smbus_write_byte_data(tc->client, reg, (ret & ~mask) | val);
++}
++
++static void sm5714_typec_vbus(struct sm5714_typec *tc, bool on)
++{
++	int ret;
++
++	if (on == tc->vbus_on)
++		return;
++
++	ret = on ? regulator_enable(tc->vbus) : regulator_disable(tc->vbus);
++	if (ret)
++		dev_err(&tc->client->dev, "cannot switch VBUS %s: %d\n", on ? "on" : "off", ret);
++	else
++		tc->vbus_on = on;
++}
++
++/* Alternate between source and sink while nothing is connected */
++static int sm5714_typec_enable_drp(struct sm5714_typec *tc)
++{
++	int ret;
++
++	ret = i2c_smbus_write_byte_data(tc->client, REG_CC_CNTL1, CC_CNTL1_DRP);
++	if (ret < 0)
++		return ret;
++
++	ret = i2c_smbus_read_byte_data(tc->client, REG_PD_STATE0);
++	if (ret < 0)
++		return ret;
++
++	ret = i2c_smbus_write_byte_data(tc->client, REG_CC_CNTL3,
++					(ret & PD_STATE0_CC) == PD_STATE0_CC_DISABLED ?
++					CC_CNTL3_UNATT_SNK : CC_CNTL3_OP_EN);
++	if (ret < 0)
++		return ret;
++
++	tc->drp = true;
++	return 0;
++}
++
++static void sm5714_typec_work(struct work_struct *work)
++{
++	struct sm5714_typec *tc = container_of(work, struct sm5714_typec, work.work);
++	struct device *dev = &tc->client->dev;
++	int ret, type;
++
++	guard(mutex)(&tc->lock);
++
++	ret = i2c_smbus_read_byte_data(tc->client, REG_CC_STATUS);
++	if (ret < 0) {
++		dev_err(dev, "cannot read the CC status: %d\n", ret);
++		/* Never keep supplying power without knowing what is connected */
++		sm5714_typec_vbus(tc, false);
++		tc->attached = -1;
++		return;
++	}
++
++	type = ret & CC_ATTACH_TYPE;
++	if (type != tc->attached) {
++		dev_info(dev, "%s (0x%02x)\n",
++			 type == CC_ATTACH_SINK ? "device connected, host mode" :
++			 type == CC_ATTACH_SOURCE ? "charger or computer connected" :
++			 "nothing connected", ret);
++
++		if (type == CC_ATTACH_SINK) {
++			sm5714_typec_update(tc, REG_PD_CNTL2, PD_CNTL2_DFP_SRC, PD_CNTL2_DFP_SRC);
++			sm5714_typec_vbus(tc, true);
++			ret = usb_role_switch_set_role(tc->role_sw, USB_ROLE_HOST);
++		} else {
++			sm5714_typec_vbus(tc, false);
++			sm5714_typec_update(tc, REG_PD_CNTL2, PD_CNTL2_DFP_SRC, 0);
++			ret = usb_role_switch_set_role(tc->role_sw, USB_ROLE_DEVICE);
++		}
++		if (ret)
++			dev_err(dev, "cannot set the USB role: %d\n", ret);
++		tc->attached = type;
++	}
++
++	/* Do not disturb a connection that was established during boot */
++	if (!tc->drp && !type) {
++		ret = sm5714_typec_enable_drp(tc);
++		if (ret < 0)
++			dev_err(dev, "cannot enable dual role detection: %d\n", ret);
++	}
++}
++
++static irqreturn_t sm5714_typec_irq(int irq, void *data)
++{
++	struct sm5714_typec *tc = data;
++	u8 st[5];
++
++	/* Reading clears the interrupt */
++	if (i2c_smbus_read_i2c_block_data(tc->client, REG_INT1, sizeof(st), st) != sizeof(st)) {
++		/* The line is level triggered, do not spin on a dead bus */
++		msleep(100);
++		return IRQ_HANDLED;
++	}
++
++	/* Cut the power right away on detach, settle before deciding anything else */
++	if (st[0] & INT1_DETACH)
++		mod_delayed_work(system_freezable_wq, &tc->work, 0);
++	else if (st[0] & INT1_ATTACH)
++		mod_delayed_work(system_freezable_wq, &tc->work, msecs_to_jiffies(50));
++
++	return IRQ_HANDLED;
++}
++
++static void sm5714_typec_release(void *data)
++{
++	struct sm5714_typec *tc = data;
++
++	cancel_delayed_work_sync(&tc->work);
++	sm5714_typec_vbus(tc, false);
++	usb_role_switch_set_role(tc->role_sw, USB_ROLE_DEVICE);
++	usb_role_switch_put(tc->role_sw);
++}
++
++static int sm5714_typec_probe(struct i2c_client *client)
++{
++	/* A mask bit of 1 disables the interrupt */
++	static const u8 mask[5] = { (u8)~(INT1_ATTACH | INT1_DETACH), 0xff, 0xff, 0xff, 0xff };
++	struct device *dev = &client->dev;
++	struct sm5714_typec *tc;
++	u8 st[5];
++	int ret;
++
++	tc = devm_kzalloc(dev, sizeof(*tc), GFP_KERNEL);
++	if (!tc)
++		return -ENOMEM;
++
++	tc->client = client;
++	tc->attached = -1;
++	INIT_DELAYED_WORK(&tc->work, sm5714_typec_work);
++	i2c_set_clientdata(client, tc);
++
++	ret = devm_mutex_init(dev, &tc->lock);
++	if (ret)
++		return ret;
++
++	ret = i2c_smbus_read_byte_data(client, REG_CC_STATUS);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "chip does not answer\n");
++
++	tc->vbus = devm_regulator_get(dev, "vbus");
++	if (IS_ERR(tc->vbus))
++		return dev_err_probe(dev, PTR_ERR(tc->vbus), "no VBUS supply\n");
++
++	tc->role_sw = usb_role_switch_get(dev);
++	if (IS_ERR_OR_NULL(tc->role_sw))
++		return dev_err_probe(dev, tc->role_sw ? PTR_ERR(tc->role_sw) : -ENODEV,
++				     "no USB role switch\n");
++
++	ret = devm_add_action_or_reset(dev, sm5714_typec_release, tc);
++	if (ret)
++		return ret;
++
++	ret = i2c_smbus_write_i2c_block_data(client, REG_INT_MASK1, sizeof(mask), mask);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "cannot set the interrupt mask\n");
++	i2c_smbus_read_i2c_block_data(client, REG_INT1, sizeof(st), st);
++
++	ret = devm_request_threaded_irq(dev, client->irq, NULL, sm5714_typec_irq,
++					IRQF_ONESHOT, "sm5714-typec", tc);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot request the interrupt\n");
++
++	schedule_delayed_work(&tc->work, 0);
++	return 0;
++}
++
++static void sm5714_typec_shutdown(struct i2c_client *client)
++{
++	struct sm5714_typec *tc = i2c_get_clientdata(client);
++
++	disable_irq(client->irq);
++	cancel_delayed_work_sync(&tc->work);
++	sm5714_typec_vbus(tc, false);
++}
++
++static int sm5714_typec_resume(struct device *dev)
++{
++	struct sm5714_typec *tc = dev_get_drvdata(dev);
++
++	/* The plug may have been changed while asleep */
++	mod_delayed_work(system_freezable_wq, &tc->work, msecs_to_jiffies(50));
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(sm5714_typec_pm, NULL, sm5714_typec_resume);
++
++static const struct of_device_id sm5714_typec_of_match[] = {
++	{ .compatible = "siliconmitus,sm5714-typec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sm5714_typec_of_match);
++
++static struct i2c_driver sm5714_typec_driver = {
++	.driver = {
++		.name = "sm5714-typec",
++		.of_match_table = sm5714_typec_of_match,
++		.pm = pm_sleep_ptr(&sm5714_typec_pm),
++	},
++	.probe = sm5714_typec_probe,
++	.shutdown = sm5714_typec_shutdown,
++};
++module_i2c_driver(sm5714_typec_driver);
++
++MODULE_DESCRIPTION("Silicon Mitus SM5714 USB Type-C attach detection");
++MODULE_LICENSE("GPL");

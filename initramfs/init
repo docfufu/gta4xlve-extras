@@ -26,7 +26,9 @@ for h in /sys/class/backlight/*; do [ -e "$h/max_brightness" ] && { m=$(cat "$h/
 s "Bildschirm: $(ls /dev/fb0 /dev/dri/card* 2>/dev/null | tr '\n' ' ') $(cat /sys/class/graphics/fb0/name 2>/dev/null) $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)"
 for n in /sys/class/input/event*/device/name; do s "Eingabe: $(cat "$n")"; done
 sleep 1
-sage() { printf '\033[2J\033[H\n\n  %s\n' "$*" > /dev/tty0 2>/dev/null; }
+# Grosse Schrift ueber das Programm tafel, ersatzweise normaler Text
+mal() { printf '\033[2J\033[H\033[?25l' > /dev/tty0 2>/dev/null; dmesg -n 1 2>/dev/null; tafel "$@" 2>/dev/null; }
+sage() { mal "3:$*" || { tafel text 2>/dev/null; printf '\033[2J\033[H\n\n  %s\n' "$*" > /dev/tty0 2>/dev/null; }; }
 # Lademodus: Samsungs Bootloader startet das ausgeschaltete Geraet, sobald ein Kabel steckt.
 # Bildschirm aus und laden. Ein/Aus-Taste: weiter zur Passwortabfrage. Kabel ab: ausschalten.
 kabel() { for q in /sys/class/power_supply/*; do [ "$(cat "$q/type" 2>/dev/null)" != Battery ] && [ "$(cat "$q/online" 2>/dev/null)" = 1 ] && return 0; done; return 1; }
@@ -51,7 +53,7 @@ laden() {
 	[ -c "$taste" ] || { s "Lademodus: keine Ein/Aus-Taste gefunden, uebersprungen"; return; }
 	s "Lademodus, Akku $(akku) %"; takt spar
 	rm -f /run/taste; head -c 24 "$taste" > /run/taste & k=$!
-	sage "Akku $(akku) %, wird geladen. Ein/Aus-Taste zum Starten."
+	p=$(akku); mal "A:$p" "8:$p %" "3:wird geladen" L:120 "!4:Ein/Aus-Taste" "3:kurz drücken zum Starten" || sage "Akku $p %, wird geladen. Ein/Aus-Taste zum Starten."
 	n=0; ab=0; wieder=0; dmesg -n 1 2>/dev/null
 	while [ ! -s /run/taste ]; do
 		kill -0 $k 2>/dev/null || { [ -s /run/taste ] || s "Lademodus: Taste nicht lesbar"; break; }
@@ -83,9 +85,9 @@ leser() {
 	done
 }
 if [ "${AUSWAHL:-0}" = 1 ]; then
-	leser; sage "Lauter: Debian    Leiser: postmarketOS    sonst: Standard"
-	i=0; while [ $i -lt 8 ] && [ ! -s /run/wahl ]; do i=$((i+1)); sleep 0.5; done
-	[ -s /run/wahl ] && { sage "Ausgewaehlt: $(cat /run/wahl)"; sleep 1; }
+	leser; mal "4:System wählen" L:100 "!5:Lauter" "5:Debian" L:80 "!5:Leiser" "5:postmarketOS" L:120 "3:nichts drücken: Standard" || sage "Lauter: Debian    Leiser: postmarketOS    sonst: Standard"
+	i=0; while [ $i -lt 20 ] && [ ! -s /run/wahl ]; do i=$((i+1)); sleep 0.5; done
+	[ -s /run/wahl ] && { w=$(cat /run/wahl); [ "$w" = debian ] && w=Debian || w=postmarketOS; mal "!5:$w" "3:ausgewählt" || sage "Ausgewaehlt: $w"; sleep 1; }
 fi
 suche() { # Geraet zu einer Partitionskennung
 	for u in /sys/class/block/*/uevent; do grep -qi "^PARTUUID=$1" "$u" && { r=/dev/$(basename "$(dirname "$u")"); [ -b "$r" ] && return 0; }; done
@@ -95,6 +97,7 @@ warte_auf() { i=0; while ! suche "$1"; do i=$((i+1)); [ $i -gt "$2" ] && return 
 # Mit frischem /run und mitgenommenem Protokoll ins eigentliche System
 wechsle() {
 	[ -s /run/leser ] && kill $(cat /run/leser) 2>/dev/null
+	dmesg -n 4 2>/dev/null; tafel text 2>/dev/null; printf '\033[?25h' > /dev/tty0 2>/dev/null
 	cp $L /newroot/var/log/entsperren.log; chmod 644 /newroot/var/log/entsperren.log; sync
 	udevadm control --exit 2>/dev/null; sleep 0.3; killall systemd-udevd udevd 2>/dev/null
 	umount /run
@@ -119,7 +122,7 @@ while [ $ziel = intern ]; do
 		sleep 1; continue
 	fi
 	tr -d '\n' < /run/pw > /run/pw2
-	sage "Passwort wird geprueft ..."
+	sage "Passwort wird geprüft ..."
 	cryptsetup open --key-file /run/pw2 --allow-discards --perf-no_read_workqueue --perf-no_write_workqueue "$I" "$NAME" >> $L 2>&1; rc=$?
 	rm -f /run/pw /run/pw2
 	s "Versuch $v, Code $rc"

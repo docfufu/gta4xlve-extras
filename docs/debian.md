@@ -4,7 +4,7 @@ Debian runs with the same kernel, modules and fixes. These packages from Debian 
 
 `rmtfs tqftpserv qrtr-tools hexagonrpcd libssc-dev iio-sensor-proxy alsa-ucm-conf mesa-vulkan-drivers libgl1-mesa-dri unl0kr`
 
-Working on my tablet: display, GPU, touch, S Pen, rotation, Wi-Fi, Bluetooth audio, speakers, on-screen keyboard (`plasma-keyboard`).
+Working on my tablet: display, GPU, touch, S Pen, rotation, Wi-Fi, Bluetooth audio, speakers, microphone (`scripts/microphone-setup.sh`), USB sticks, standby, on-screen keyboard (`plasma-keyboard`).
 
 ## What Debian does not do by itself
 
@@ -15,6 +15,9 @@ Working on my tablet: display, GPU, touch, S Pen, rotation, Wi-Fi, Bluetooth aud
 | Kernel already has a pd-mapper | `systemctl mask pd-mapper.service` (`CONFIG_QCOM_PD_MAPPER=y` in this kernel) |
 | Desktop stays black for minutes, no battery icon | with `Install-Recommends "false"`, install `upower` yourself |
 | Sensors | `hexagonrpcd` as two services (`-d adsp`, and `-d adsp -s`) with `-R` pointing to the sensor files, started by the `fastrpc-adsp` device |
+| Password field on the lock screen vanishes as soon as you lift your finger | Plasma 6.7 bug ([KDE 507516](https://bugs.kde.org/show_bug.cgi?id=507516)), does not happen with 6.8.4 on postmarketOS. `scripts/lockscreen-touch-fix.sh` patches the QML file and repeats that after updates |
+| Programs killed when memory runs out | Debian sets up no swap. Install `systemd-zram-generator` with `zram-size = ram`, `compression-algorithm = zstd` (the only one in this kernel) |
+| Tablet does not wake up from standby | The two `hexagonrpcd` services have to stop before suspend, as they do in postmarketOS: `Conflicts=suspend.target` and `Before=suspend.target` in the `[Unit]` section. Before: 0 of 1 resumes, after: 4 of 4 |
 
 WirePlumber rule, `/etc/wireplumber/wireplumber.conf.d/51-gta4xlve.conf`:
 

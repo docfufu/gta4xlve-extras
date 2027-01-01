@@ -1,7 +1,7 @@
 # Debian and postmarketOS on the Galaxy Tab S6 Lite 2022 (SM-P613, gta4xlve)
 
 Fixes that go on top of [pliskin-industrie/gta4xlve-pmos](https://github.com/pliskin-industrie/gta4xlve-pmos)
-(kernel 7.3.3). That port, and the work by [mikroffarad](https://github.com/mikroffarad/linux/tree/gta4xlve-dev)
+(kernel 7.3.3, also running with 7.3.11). That port, and the work by [mikroffarad](https://github.com/mikroffarad/linux/tree/gta4xlve-dev)
 it builds on, did the hard part. This repository fills some gaps
 and shows how to run **Debian testing with KDE Plasma** on the same kernel.
 
@@ -18,7 +18,9 @@ and shows how to run **Debian testing with KDE Plasma** on the same kernel.
 |---|---|---|
 | Desktop | KDE Plasma | KDE Plasma 6.7 |
 | Display, GPU, touch, S Pen, rotation | works | works |
-| Wi-Fi, Bluetooth audio, speakers | works | works, needs three small fixes |
+| Wi-Fi, Bluetooth audio, speakers | works | works, needs a few small fixes |
+| USB sticks | works | works |
+| Microphone | same script, not tested there yet | works |
 | Encrypted internal storage | works | works |
 | How to | [Usage](#usage) | [docs/debian.md](docs/debian.md) |
 
@@ -37,13 +39,15 @@ There is no ready-made Debian image here: [docs/debian.md](docs/debian.md) lists
 | Rotation sensor | not working | works, also after a reboot | `scripts/rotation-setup.sh`, `scripts/iio-sensor-proxy-build.sh` |
 | Speakers in the desktop | manual workaround after each boot | automatic, with a UCM profile | `scripts/speakers-setup.sh` |
 | Bluetooth audio | controller usually gone after boot | works after every boot so far | `scripts/radio-setup.sh` |
+| USB sticks (host mode) | not working | works, the port detects them by itself | `patches/0029-*.patch` |
+| Microphone | not working | works, main microphone only | `scripts/microphone-setup.sh` |
 | Encrypted internal storage | - | passphrase prompt with on-screen keyboard | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Charging while switched off | boots the system | charges with the screen off | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Wi-Fi at boot | sometimes missing | there on every boot so far | `patches/0028-*.patch` |
 
-Not covered: microphone, headphone jack, cameras, USB host. 
+Not covered: second microphone, headphone jack, cameras, USB Power Delivery. Keyboards and hubs on the USB port are untested.
 
-Measured once on my device: about 4 % battery overnight in standby (9 hours), about 9 % per hour of light use.
+Measured once each on my device: 2 % (Debian) and 4 % (postmarketOS, 9 hours) battery overnight in standby, about 9 % per hour of light use.
 
 ## Findings
 
@@ -80,6 +84,16 @@ Bluetooth. My setup also has `options hci_uart ibs_host_sleep=0`. I have not tes
 channel and moderate gain. **Samsung's speaker protection does not run on mainline**, so do not raise the gain
 carelessly. A service rebinds the amplifiers once after boot.
 
+**USB host mode.** Three blocks of the SM5714 work together: Type-C detection at I2C address 0x33 on `i2c11`, the 5 V boost
+in the charger (0x49) and the switch for D+/D- (0x25). Patch 0029 supplies 5.1 V with a 900 mA limit, only if nothing else
+powers the port, and keeps it off after an overload until you pull the plug. It is USB 2 only, and the port does not charge the
+tablet while a device is connected. I tested detach, overload and role changes in QEMU with simulated chips, and a 256 GB stick
+followed by a charger on the tablet. **This patch touches the charger chip**, so check afterwards that yours still charges.
+
+**Microphone.** The main microphone is ADC1, recorded through `TX_CODEC_DMA_TX_3`. The route to the DSP has to be in the
+`SectionVerb` of the UCM profile. If it is only set by the device, PipeWire cannot open the microphone while probing, drops the
+whole profile and you are left with "Dummy Output". It records on `hw:0,1`, separate from playback.
+
 **Rotation.** The accelerometer sits behind the ADSP. No kernel change is needed. It takes `hexagonrpcd`, `libssc`,
 `iio-sensor-proxy`, Samsung's sensor configuration from the vendor partition, and the registry from `persist`.
 The script reads both from **your own** device. The mount matrix is `-1, 0, 0; 0, -1, 0; 0, 0, 1`.
@@ -94,17 +108,18 @@ stays `undefined`. `userspace/iio-sensor-proxy-3.9-start-early-claims.patch` sta
 ## Usage
 
 Apply the kernel patches on top of the 25 patches of the base port and rebuild kernel, DTB and modules
-(`CONFIG_TOUCHSCREEN_WACOM_W9000=m`):
+(`CONFIG_TOUCHSCREEN_WACOM_W9000=m`, `CONFIG_TYPEC_SM5714=m`, `CONFIG_USB_DWC3_DUAL_ROLE=y`):
 
 ```sh
 git apply /path/to/gta4xlve-extras/patches/*.patch
 ```
 
-The kernel is the same for both systems. The scripts below are for postmarketOS, for Debian see [docs/debian.md](docs/debian.md).
+The kernel is the same for both systems. The scripts below are for postmarketOS, `microphone-setup.sh` works on both. For Debian see [docs/debian.md](docs/debian.md).
 Run them on a PC that can reach the tablet over SSH. Their messages are in German.
 
 ```sh
 bash scripts/speakers-setup.sh user@tablet
+bash scripts/microphone-setup.sh user@tablet         # after speakers-setup.sh, records a short sample
 bash scripts/radio-setup.sh user@tablet einrichten                                    # then reboot
 PERSIST=/path/to/persist.img bash scripts/rotation-setup.sh user@tablet einrichten   # then reboot
 bash scripts/rotation-setup.sh user@tablet ausrichten 180                            # then reboot
