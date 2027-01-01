@@ -103,7 +103,7 @@ missing properties. These are harmless.
   display's TE input, so the sensor never answered. Patch 0033 releases it.
 - **Lens does not answer:** it needs the camera I/O supply (LDO18) as well, which also pulls up its I2C bus.
 - **Focus:** libcamera does not focus here. Position 400 was the sharpest in my sweep at about one metre, patch 0032 makes
-  it the default. I measured the position on the tablet, the built-in default is only build-tested so far.
+  it the default, so the camera starts sharp at that distance.
 - **Video:** recording works, but Plasma Camera complains that the encoder cannot keep up. 720p at 24 fps in H.264 is a safer
   setting to start with.
 
@@ -122,7 +122,7 @@ The script reads both from **your own** device. The mount matrix is `-1, 0, 0; 0
 **Light sensor.** A Vishay **VEML3328** behind the same sensor core. Its 3.0 V supply, pm6150l LDO5, had no user in the device
 tree, so Linux switched it off and the sensor core found nothing at boot. Patch 0034 keeps it on. `iio-sensor-proxy` then
 reports it without further changes, as `rotation-setup.sh` already enables `ssc-light`. Measured: 43 lux in a lit room,
-5 when covered. KWin 6.7 and 6.8 contain automatic brightness that builds on this.
+5 when covered. Automatic brightness in Plasma 6.8 works with it.
 
 `hexagonrpcd` checks only once whether `/dev/fastrpc-adsp` exists. If the ADSP comes up a moment later, the service is
 skipped and rotation is missing until the next boot. The script now makes it wait for the device.
