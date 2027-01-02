@@ -20,7 +20,8 @@ and shows how to run **Debian testing with KDE Plasma** on the same kernel.
 | Display, GPU, touch, S Pen, rotation | works | works |
 | Wi-Fi, Bluetooth audio, speakers | works | works, needs a few small fixes |
 | USB sticks | works | works |
-| Cameras, front and rear | work, no autofocus | work, no autofocus |
+| Cameras, front and rear | work, autofocus in the rear one | work, autofocus in the rear one |
+| Video recording | 720p at 30 fps | 720p at 30 fps |
 | Microphone | works | works |
 | Light sensor, automatic brightness | works | works |
 | Encrypted internal storage | works | works |
@@ -43,13 +44,15 @@ There is no ready-made Debian image here: [docs/debian.md](docs/debian.md) lists
 | Bluetooth audio | controller usually gone after boot | works after every boot so far | `scripts/radio-setup.sh` |
 | USB sticks (host mode) | not working | works, the port detects them by itself | `patches/0029-*.patch` |
 | Microphone | not working | works, main microphone only | `scripts/microphone-setup.sh` |
-| Cameras (front 5 MP, rear 8 MP) | not working | both work at 30 fps, photos in Plasma Camera, fixed focus | `patches/0030-*` to `0033-*`, `scripts/camera-setup.sh` |
+| Cameras (front 5 MP, rear 8 MP) | not working | both work at 30 fps, photos in Plasma Camera | `patches/0030-*` to `0033-*`, `scripts/camera-setup.sh` |
+| Autofocus and colours, rear camera | fixed focus, pale | sharp in about 1.2 s, calibrated colours | `userspace/libcamera/`, [docs/cameras.md](docs/cameras.md) |
+| Video in Plasma Camera | 6 fps with artefacts | 720p at 30 fps | `userspace/plasma-camera/`, [docs/cameras.md](docs/cameras.md) |
 | Light sensor | not found | reports lux values to the desktop | `patches/0034-*.patch`, `scripts/rotation-setup.sh` |
 | Encrypted internal storage | - | passphrase prompt with on-screen keyboard | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Charging while switched off | boots the system | charges with the screen off | `initramfs/`, [docs/encrypted-boot.md](docs/encrypted-boot.md) |
 | Wi-Fi at boot | sometimes missing | there on every boot so far | `patches/0028-*.patch` |
 
-Not covered: second microphone, headphone jack, autofocus, USB Power Delivery. Keyboards and hubs on the USB port are untested.
+Not covered: second microphone, headphone jack, tap to focus, hardware video encoding, USB Power Delivery. Keyboards and hubs on the USB port are untested.
 
 Measured once each on my device: 2 % (Debian) and 4 % (postmarketOS, 9 hours) battery overnight in standby, about 9 % per hour of light use.
 
@@ -96,20 +99,19 @@ followed by a charger on the tablet. **This patch touches the charger chip**, so
 
 **Cameras.** Front: GalaxyCore **GC5035**, 2 lanes on CSIPHY2, I2C 0x37. Rear: Samsung **S5K4HA**, 4 lanes on CSIPHY0,
 I2C 0x2d, with a DW9807 compatible lens driver at 0x0c. libcamera 0.8 processes the raw images on the GPU, about 12 ms per
-frame at 1280x960. The sensors are not calibrated in libcamera, so colours are neutral at best and it prints warnings about
-missing properties. These are harmless.
+frame at 1280x960. Without a tuning file libcamera does not know these sensors, so colours are neutral at best and it prints
+warnings about missing properties. These are harmless.
 
 - **Rear camera silent:** GPIO 10 switches its 1.2 V supply on this board. The panel node had claimed that pin as the
   display's TE input, so the sensor never answered. Patch 0033 releases it.
 - **Lens does not answer:** it needs the camera I/O supply (LDO18) as well, which also pulls up its I2C bus.
-- **Focus:** libcamera does not focus here. Position 400 was the sharpest in my sweep at about one metre, patch 0032 makes
-  it the default, so the camera starts sharp at that distance.
-- **Video:** recording works, but Plasma Camera complains that the encoder cannot keep up. 720p at 24 fps in H.264 is a safer
-  setting to start with.
+- **Focus:** position 400 was the sharpest in my sweep at about one metre, patch 0032 makes it the default, so the camera starts
+  sharp at that distance. libcamera 0.8 itself does not focus here.
+- **Autofocus, colours, video:** these need patched builds of libcamera and Plasma Camera, see [docs/cameras.md](docs/cameras.md).
 
 This builds on other people's work: the sc7180-camss patches by George Chan, the GC5035 driver from ChromeOS, Samsung's
 GPL kernel for the register tables, the S5KJN1 driver as a model, and the Galaxy S10 port by omnipha, which showed the S5K4HA
-running on mainline.
+running on mainline. The autofocus comes from SputnikRocket's port for the Galaxy Tab S6.
 
 **Microphone.** The main microphone is ADC1, recorded through `TX_CODEC_DMA_TX_3`. The route to the DSP has to be in the
 `SectionVerb` of the UCM profile. If it is only set by the device, PipeWire cannot open the microphone while probing, drops the
@@ -167,4 +169,4 @@ For that reason they are not meant for submission to postmarketOS / Nura as they
 ## License
 
 Kernel patches: under the license of the files they change. `iio-sensor-proxy` patch and `scripts/iio-sensor-proxy-build.sh`
-(contains the patched source): GPL-3.0. Everything else, including `initramfs/`: GPL-2.0.
+(contains the patched source): GPL-3.0. libcamera patches: LGPL-2.1-or-later, tuning file CC0-1.0. Plasma Camera patch: GPL-2.0-or-later. Everything else, including `initramfs/`: GPL-2.0.
